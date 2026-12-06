@@ -25,6 +25,10 @@
 :root {
   --deck-h: 136px;
 }
+/* Puzzle mode swaps the two-row deck for a single row (set on <html data-game>). */
+:root[data-game='puzzle'] {
+  --deck-h: 84px;
+}
 
 /* Theme accents: the UI picks up the active arena theme (set on <html data-theme>). */
 :root,
@@ -45,7 +49,8 @@
   --color-neon-soft: #e1edff;
 }
 @media (max-height: 500px) {
-  :root {
+  :root,
+  :root[data-game='puzzle'] {
     --deck-h: 74px;
   }
 }

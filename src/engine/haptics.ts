@@ -61,6 +61,8 @@ export const haptics = {
   tap: () => buzz(15),
   /** 30 ms — an object was flung. */
   fling: () => buzz(30),
+  /** 25 ms — the puzzle slingshot fired (distinct from the 20 ms impact rumble). */
+  launch: () => buzz(25),
   /** 15 ms — the laser severed an object (one per severed object). */
   slice: () => buzz(15),
   /** 20 ms — high-speed impact against the floor or a wall. Max once per 120 ms. */

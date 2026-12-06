@@ -7,6 +7,13 @@ interface Props extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'onClick'>
 const TAP_SLOP_PX = 12
 const TAP_MAX_MS = 700
 const DEDUPE_MS = 600
+/**
+ * Time of the last tap handled by ANY TapButton. A tap can swap the UI under the
+ * finger (Sandbox ⇄ Puzzle puts a different button in the same spot, e.g. Exit
+ * puzzle → Clear all), and the browser's follow-up click then lands on the newly
+ * mounted button. Shared, so no button acts on the click that trails another's tap.
+ */
+let lastTapAt = -Infinity
 
 /**
  * A button that acts on a clean pointer tap (down + up on the same pointer,
@@ -14,11 +21,11 @@ const DEDUPE_MS = 600
  * Chrome can drop that click when a tap lands right after a fast swipe on the
  * arena (it treats the tap as stopping the previous gesture), which made HUD
  * buttons feel dead mid-game. `click` still works for keyboards and screen
- * readers, de-duplicated so a normal tap never fires twice.
+ * readers, de-duplicated so a normal tap never fires twice — on this button or
+ * on whichever button the tap just put in its place.
  */
 export function TapButton({ onTap, onPointerDown, onPointerUp, onPointerCancel, type = 'button', ...rest }: Props) {
   const down = useRef<{ id: number; x: number; y: number; t: number } | null>(null)
-  const firedAt = useRef(-Infinity)
 
   return (
     <button
@@ -35,7 +42,7 @@ export function TapButton({ onTap, onPointerDown, onPointerUp, onPointerCancel, 
         down.current = null
         if (!d || d.id !== e.pointerId || rest.disabled) return
         if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > TAP_SLOP_PX || e.timeStamp - d.t > TAP_MAX_MS) return
-        firedAt.current = e.timeStamp
+        lastTapAt = e.timeStamp
         onTap()
       }}
       onPointerCancel={(e: ReactPointerEvent<HTMLButtonElement>) => {
@@ -43,7 +50,7 @@ export function TapButton({ onTap, onPointerDown, onPointerUp, onPointerCancel, 
         down.current = null
       }}
       onClick={(e) => {
-        if (e.timeStamp - firedAt.current < DEDUPE_MS) return
+        if (e.timeStamp - lastTapAt < DEDUPE_MS) return
         onTap()
       }}
     />

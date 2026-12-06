@@ -69,6 +69,7 @@ import {
 } from './materials'
 import { createNitroMaterial, type NitroMaterial } from './nitro'
 import { DEFAULT_THEME, THEMES, nextColorIndex, type Theme, type ThemeId } from './themes'
+import { PEDESTAL_TOP, PUZZLE, PuzzleFx, predictTrajectory } from './puzzle'
 
 export type RapierApi = typeof RAPIER
 
@@ -95,6 +96,18 @@ export interface AudioSink {
   singularity(type: SingularityType | null): void
   freeze(frozen: boolean): void
   shutter(): void
+  launch(power: number): void
+  cancel(kind: 'tremor'): void
+}
+
+export type BallState = 'ready' | 'aiming' | 'flying'
+
+/** What the UI needs to know about Puzzle mode. */
+export interface PuzzleUiState {
+  active: boolean
+  shots: number
+  maxShots: number
+  ballState: BallState
 }
 
 export interface EngineOptions {
@@ -110,6 +123,7 @@ export interface EngineOptions {
   onSingularityChange?: (state: SingularityState) => void
   onFrozenChange?: (frozen: boolean) => void
   onTremorChange?: (active: boolean) => void
+  onPuzzleChange?: (state: PuzzleUiState) => void
 }
 
 /** One body in a saved scene ("digital taxidermy"). Debris is never saved. */
@@ -186,6 +200,10 @@ interface PhysObject {
   armed: boolean
   inField: boolean
   inCore: boolean
+  /** Puzzle range body: a stack block or the slingshot ball. */
+  role: 'block' | 'ball' | null
+  /** Never fractures or detonates (the slingshot ball). */
+  unbreakable: boolean
 }
 
 interface BodyInit {
@@ -204,8 +222,43 @@ interface BodyInit {
   popIn?: boolean
   /** 'spawn' = protected until shortly after the first landing; a number = seconds of protection. */
   grace?: 'spawn' | number
-  /** Create the body asleep (restored scenes that were at rest). */
+  /**
+   * Start the body asleep (restored scenes that were at rest, the puzzle stack).
+   * It is created awake and put to sleep right after its first step: Rapier finds
+   * no contacts for a body inserted asleep, so once something woke it, it would
+   * free-fall into its supports for a few steps before the solver caught it.
+   */
   sleeping?: boolean
+  /** Start as a kinematic body (the slingshot ball waiting in its cradle). */
+  kinematic?: boolean
+  role?: 'block' | 'ball'
+  unbreakable?: boolean
+}
+
+interface PuzzleState {
+  shots: number
+  maxShots: number
+  fired: boolean
+  ballState: BallState
+  ball: PhysObject | null
+  pedestal: RAPIER.RigidBody
+  pedestalCollider: number
+}
+
+/** The sandbox as it was when Puzzle mode started (kept in memory only). */
+interface SandboxStash {
+  scene: SavedScene
+  frozen: boolean
+  gravity: number
+  restitution: number
+  friction: number
+  destructible: boolean
+}
+
+interface LaunchDrag {
+  pointerId: number
+  /** Where the finger is pulling the ball to (on the fixed aim plane). */
+  pouch: THREE.Vector3
 }
 
 /** Finger position on the drag plane (unclamped), stamped with the pointer event time in ms. */
@@ -360,6 +413,10 @@ export class PhysicsEngine {
   private theme: Theme
   private readonly audio: AudioSink | null
   private frozen = false
+  private puzzle: PuzzleState | null = null
+  private stash: SandboxStash | null = null
+  private launch: LaunchDrag | null = null
+  private readonly puzzleFx: PuzzleFx
   private tremor: { t: number; duration: number; bounces: number } | null = null
   /** Sim times of the last tremor (diagnostics / tests). */
   private lastTremor: { start: number; end: number | null } | null = null
@@ -389,6 +446,8 @@ export class PhysicsEngine {
   private readonly activePointers = new Set<number>()
 
   private fractureQueue: PhysObject[] = []
+  /** Bodies created "asleep": put to sleep after the next step, once their contacts exist. */
+  private sleepAfterStep: PhysObject[] = []
   private detonations: { obj: PhysObject; dueStep: number }[] = []
   private lastScheduledDetonation = -Infinity
   private readonly detonationLog: DetonationRecord[] = []
@@ -549,6 +608,7 @@ export class PhysicsEngine {
     this.explosions = new Explosions(this.scene)
     this.singularityFx = new SingularityFx(this.scene)
     this.laser = new LaserOverlay(host)
+    this.puzzleFx = new PuzzleFx(this.scene)
 
     // ---------- Physics ----------
     this.world = new R.World({ x: 0, y: this.gravityY, z: 0 })
@@ -637,7 +697,7 @@ export class PhysicsEngine {
   // =====================================================================
 
   spawn(kind: ShapeKind): void {
-    if (this.disposed) return
+    if (this.disposed || this.puzzle) return // no spawning in Puzzle mode
     if (!this.ensureCapacity(1)) return
     const g = this.gravityY
     const spread = Math.min(ARENA.halfX, ARENA.halfZ) - 1.2
@@ -666,6 +726,7 @@ export class PhysicsEngine {
   }
 
   clearAll(): void {
+    if (this.puzzle) return // Clear All is a sandbox tool
     if (this.drag) this.endDrag(false)
     for (const obj of [...this.alive]) this.despawn(obj, 'shrink')
     this.fractureQueue = []
@@ -674,6 +735,11 @@ export class PhysicsEngine {
   }
 
   setGravity(y: number): void {
+    // Puzzle mode locks gravity to Earth; remember the choice for when the sandbox returns.
+    if (this.puzzle && this.stash) {
+      this.stash.gravity = y
+      return
+    }
     const wasZero = Math.abs(this.gravityY) < 0.01
     this.gravityY = y
     const g = this.world.gravity
@@ -699,6 +765,11 @@ export class PhysicsEngine {
   }
 
   setMaterial(restitution: number, friction: number): void {
+    if (this.puzzle && this.stash) {
+      this.stash.restitution = restitution
+      this.stash.friction = friction
+      return
+    }
     const frictionChanged = friction !== this.friction
     this.restitution = restitution
     this.friction = friction
@@ -714,6 +785,10 @@ export class PhysicsEngine {
   }
 
   setDestructible(on: boolean): void {
+    if (this.puzzle && this.stash) {
+      this.stash.destructible = on
+      return
+    }
     this.destructible = on
     if (!on) {
       for (const obj of this.fractureQueue) obj.pendingFracture = false
@@ -734,6 +809,7 @@ export class PhysicsEngine {
    * never more than one). `null` dismisses it.
    */
   setSingularity(type: SingularityType | null): void {
+    if (this.puzzle && type !== null) return // no singularities in Puzzle mode
     if (type === null) {
       this.dismissSingularity()
       return
@@ -762,6 +838,11 @@ export class PhysicsEngine {
     const needV = (ARENA.height * 0.62) / Math.tan(vFov / 2)
     const dist = THREE.MathUtils.clamp(Math.max(needH, needV), 11, 30)
     const polar = THREE.MathUtils.degToRad(57)
+    // Drop any leftover orbit momentum first (damping would keep turning the
+    // camera for a few frames after the reset otherwise).
+    this.controls.enableDamping = false
+    this.controls.update()
+    this.controls.enableDamping = true
     this.controls.target.set(0, 2, 0)
     this.camera.position.set(0, 2 + Math.cos(polar) * dist, Math.sin(polar) * dist)
     this.controls.maxDistance = Math.max(34, dist * 1.4)
@@ -837,6 +918,7 @@ export class PhysicsEngine {
     m.stars.color.set(t.stars)
     m.stars.opacity = t.starsOpacity
     m.stars.visible = t.starsOpacity > 0
+    this.puzzleFx.applyTheme(t)
     m.shape.roughness = t.shapeRoughness
     m.shape.userData.uniforms.uGlow.value = t.shapeGlow
     m.shape.userData.uniforms.uRim.value = t.shapeRim
@@ -866,6 +948,7 @@ export class PhysicsEngine {
    */
   setFrozen(frozen: boolean): void {
     if (frozen === this.frozen) return
+    if (frozen && this.puzzle) return // the puzzle runs in real time
     this.frozen = frozen
     if (frozen) {
       if (this.drag) this.endDrag(false)
@@ -887,7 +970,7 @@ export class PhysicsEngine {
    * sleeping bodies when world.gravity changes, so every body is woken first.
    */
   triggerTremor(): boolean {
-    if (this.disposed || this.frozen || this.tremor) return false
+    if (this.disposed || this.frozen || this.tremor || this.puzzle) return false
     this.tremorWoken = 0
     for (const obj of this.alive) {
       if (!obj.body || obj === this.drag?.obj) continue
@@ -960,6 +1043,253 @@ export class PhysicsEngine {
     }
   }
 
+  // ---------- Puzzle mode ----------
+
+  get isPuzzle(): boolean {
+    return this.puzzle !== null
+  }
+
+  /**
+   * Swap the sandbox for the puzzle test range. The sandbox is captured with the
+   * save serializer (debris skipped, sliced sizes kept) into memory only — the
+   * save slots are never touched — and restored through loadScene on exit.
+   */
+  enterPuzzle(): boolean {
+    if (this.disposed || this.puzzle) return false
+    this.stash = {
+      scene: this.serializeScene(),
+      frozen: this.frozen,
+      gravity: this.gravityY,
+      restitution: this.restitution,
+      friction: this.friction,
+      destructible: this.destructible,
+    }
+    // Clean slate: no gestures, no quake (gravity restored), no singularity (its
+    // drone fades out), and the clock running.
+    if (this.drag) this.endDrag(false)
+    if (this.slice) this.endSlice()
+    if (this.singularityGesture) this.endSingularityGesture(false)
+    this.stopTremor()
+    this.setSingularity(null)
+    this.setFrozen(false)
+    for (const obj of [...this.alive]) this.despawn(obj, 'instant')
+    this.fractureQueue = []
+    this.detonations = []
+    this.explosions.clear()
+    // Puzzle physics: Earth gravity, fixed materials, breakable structures.
+    this.setGravity(PUZZLE.gravity)
+    this.setMaterial(PUZZLE.restitution, PUZZLE.friction)
+    this.destructible = true
+
+    const R = this.R
+    const pedestal = this.world.createRigidBody(R.RigidBodyDesc.fixed())
+    const { pedestalCenter: pc, pedestalHalf: ph } = PUZZLE
+    const collider = this.world.createCollider(
+      R.ColliderDesc.cuboid(ph.x, ph.y, ph.z)
+        .setTranslation(pc.x, pc.y, pc.z)
+        .setFriction(1)
+        .setRestitution(0)
+        .setFrictionCombineRule(R.CoefficientCombineRule.Min)
+        .setRestitutionCombineRule(R.CoefficientCombineRule.Max)
+        .setContactForceEventThreshold(1e12),
+      pedestal,
+    )
+    // Treat the pedestal top like the floor: impacts on it ring, rumble and can fracture.
+    this.arenaSurfaces.set(collider.handle, { normal: new THREE.Vector3(0, 1, 0), axis: 'y', coord: PEDESTAL_TOP })
+    this.puzzle = {
+      shots: PUZZLE.maxShots,
+      maxShots: PUZZLE.maxShots,
+      fired: false,
+      ballState: 'ready',
+      ball: null,
+      pedestal,
+      pedestalCollider: collider.handle,
+    }
+    this.spawnPuzzleBodies()
+    this.puzzleFx.setVisible(true)
+    this.applyModeToControls()
+    this.markActive()
+    this.notifyPuzzle()
+    return true
+  }
+
+  /** Leave Puzzle mode: tear the range down, restore the player's settings and their sandbox. */
+  exitPuzzle(): boolean {
+    const p = this.puzzle
+    if (!p) return false
+    if (this.launch) this.endLaunch(false)
+    for (const obj of [...this.alive]) this.despawn(obj, 'instant')
+    this.fractureQueue = []
+    this.detonations = []
+    this.arenaSurfaces.delete(p.pedestalCollider)
+    this.world.removeRigidBody(p.pedestal)
+    this.puzzleFx.setVisible(false)
+    this.puzzle = null
+    const stash = this.stash
+    this.stash = null
+    if (stash) {
+      this.setGravity(stash.gravity)
+      this.setMaterial(stash.restitution, stash.friction)
+      this.setDestructible(stash.destructible)
+      // The existing load path (zero velocities, resting bodies asleep). It freezes
+      // the scene; put the clock back the way the player left it.
+      this.loadScene(stash.scene)
+      this.setFrozen(stash.frozen)
+    }
+    this.applyModeToControls()
+    this.markActive()
+    this.notifyPuzzle()
+    return true
+  }
+
+  /** Rebuild the stack and reload the shot. */
+  resetPuzzle(): void {
+    const p = this.puzzle
+    if (!p) return
+    if (this.launch) this.endLaunch(false)
+    for (const obj of [...this.alive]) this.despawn(obj, 'instant')
+    this.fractureQueue = []
+    this.detonations = []
+    p.shots = p.maxShots
+    p.fired = false
+    p.ballState = 'ready'
+    this.spawnPuzzleBodies()
+    this.markActive()
+    this.notifyPuzzle()
+  }
+
+  /**
+   * The test stack (asleep, unbreakable until the first shot) and the heavy ball,
+   * held kinematic in the slingshot cradle until it is fired.
+   */
+  private spawnPuzzleBodies(): void {
+    const p = this.puzzle
+    if (!p) return
+    const { pedestalCenter: pc, stackCount, anchor, ballRadius, ballMass } = PUZZLE
+    const h = CUBE_FORM().d.x
+    for (let i = 0; i < stackCount; i++) {
+      const block = this.createBody({
+        form: CUBE_FORM(),
+        material: 'cube',
+        pos: new THREE.Vector3(pc.x, PEDESTAL_TOP + h + i * (h * 2 + 0.002), pc.z),
+        quat: new THREE.Quaternion(),
+        colorIndex: i,
+        popIn: true,
+        sleeping: true,
+        role: 'block',
+      })
+      block.graceUntil = Infinity // no breaking while the stack settles, until the first shot
+      block.awaitingFirstImpact = false
+    }
+    p.ball = this.createBody({
+      form: makeForm('sphere', ballRadius),
+      material: 'launcher',
+      pos: anchor.clone(),
+      quat: new THREE.Quaternion(),
+      mass: ballMass,
+      colorIndex: 3,
+      popIn: true,
+      kinematic: true,
+      role: 'ball',
+      unbreakable: true,
+    })
+    this.puzzleFx.updateBands(anchor)
+  }
+
+  private notifyPuzzle(): void {
+    const p = this.puzzle
+    this.opts.onPuzzleChange?.({
+      active: p !== null,
+      shots: p?.shots ?? 0,
+      maxShots: p?.maxShots ?? PUZZLE.maxShots,
+      ballState: p?.ballState ?? 'ready',
+    })
+  }
+
+  /** End a quake immediately and put gravity back to normal. */
+  private stopTremor(): void {
+    if (!this.tremor) return
+    this.tremor = null
+    if (this.lastTremor) this.lastTremor.end = this.simTime
+    this.world.gravity = { x: 0, y: this.gravityY, z: 0 }
+    this.audio?.cancel('tremor')
+    this.opts.onTremorChange?.(false)
+  }
+
+  private hitsBall(clientX: number, clientY: number): boolean {
+    const ball = this.puzzle?.ball
+    if (!ball) return false
+    const rect = this.canvas.getBoundingClientRect()
+    const c = _v1.copy(ball.currPos).project(this.camera)
+    const cx = rect.left + ((c.x + 1) / 2) * rect.width
+    const cy = rect.top + ((1 - c.y) / 2) * rect.height
+    const screenUp = _v3.setFromMatrixColumn(this.camera.matrixWorld, 1).normalize()
+    const e = _v2.copy(ball.currPos).addScaledVector(screenUp, ball.radius).project(this.camera)
+    const pr = Math.hypot((e.x - c.x) * 0.5 * rect.width, (e.y - c.y) * 0.5 * rect.height)
+    return Math.hypot(clientX - cx, clientY - cy) <= Math.max(PUZZLE.touchRadius, pr * 1.3)
+  }
+
+  /** Move the pouch to the finger's point on the fixed aim plane and refresh the arc. */
+  private updateLaunch(clientX: number, clientY: number): void {
+    const l = this.launch
+    if (!l) return
+    const { anchor, aimNormal, maxPull, ballRadius } = PUZZLE
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(aimNormal, anchor)
+    if (!this.pointerToPlane(clientX, clientY, plane, _v2)) return
+    const pull = _v2.sub(anchor)
+    if (pull.length() > maxPull) pull.setLength(maxPull)
+    l.pouch.copy(anchor).add(pull)
+    l.pouch.y = Math.max(l.pouch.y, ballRadius + 0.12)
+    l.pouch.x = THREE.MathUtils.clamp(l.pouch.x, -ARENA.halfX + ballRadius, ARENA.halfX - ballRadius)
+    l.pouch.z = THREE.MathUtils.clamp(l.pouch.z, -ARENA.halfZ + ballRadius, ARENA.halfZ - ballRadius)
+    const v = this.launchVelocity(l.pouch, _v3)
+    const n = v ? predictTrajectory(l.pouch, v, PUZZLE.gravity, ARENA, this.puzzleFx.trajectory) : 0
+    this.puzzleFx.setTrajectory(n)
+    this.needsRender = true
+  }
+
+  /** Launch velocity for a pouch position, or null when the pull is too short to fire. */
+  private launchVelocity(pouch: THREE.Vector3, out: THREE.Vector3): THREE.Vector3 | null {
+    out.subVectors(PUZZLE.anchor, pouch)
+    const len = out.length()
+    if (len < PUZZLE.minPull) return null
+    return out.setLength((Math.min(len, PUZZLE.maxPull) / PUZZLE.maxPull) * PUZZLE.maxLaunchSpeed)
+  }
+
+  /** Finger lifted: fire if the pull was long enough, otherwise let the ball return to the cradle. */
+  private endLaunch(fire: boolean): void {
+    const l = this.launch
+    const p = this.puzzle
+    if (!l) return
+    this.launch = null
+    try {
+      if (this.canvas.hasPointerCapture(l.pointerId)) this.canvas.releasePointerCapture(l.pointerId)
+    } catch {
+      /* pointer already gone */
+    }
+    this.puzzleFx.setTrajectory(0)
+    const ball = p?.ball
+    const v = fire ? this.launchVelocity(l.pouch, new THREE.Vector3()) : null
+    if (p && ball?.body && v && p.shots > 0) {
+      ball.body.setBodyType(this.R.RigidBodyType.Dynamic, true)
+      ball.body.setLinvel({ x: v.x, y: v.y, z: v.z }, true)
+      ball.body.setAngvel({ x: -v.z * 0.6, y: 0, z: v.x * 0.6 }, true)
+      p.shots--
+      p.fired = true
+      p.ballState = 'flying'
+      // From the first shot on, the stack can break.
+      for (const obj of this.alive) if (obj.role === 'block') obj.graceUntil = this.simTime
+      this.puzzleFx.updateBands(PUZZLE.anchor)
+      haptics.launch()
+      this.audio?.launch(v.length() / PUZZLE.maxLaunchSpeed)
+    } else if (p) {
+      p.ballState = 'ready'
+    }
+    this.applyModeToControls()
+    this.markActive()
+    this.notifyPuzzle()
+  }
+
   // ---------- Digital taxidermy (save / load) ----------
 
   /** Snapshot of the permanent bodies: debris and despawning bodies are skipped. */
@@ -989,6 +1319,7 @@ export class PhysicsEngine {
    * (bodies that were resting are restored asleep and stay put even then).
    */
   loadScene(scene: SavedScene): number {
+    if (this.puzzle) return 0 // save slots are sandbox-only
     if (this.drag) this.endDrag(false)
     if (this.slice) this.endSlice()
     for (const obj of [...this.alive]) this.despawn(obj, 'instant')
@@ -1108,6 +1439,27 @@ export class PhysicsEngine {
       },
       frozen: this.frozen,
       theme: this.theme.id,
+      restitution: this.restitution,
+      friction: this.friction,
+      puzzle: this.puzzle
+        ? {
+            shots: this.puzzle.shots,
+            maxShots: this.puzzle.maxShots,
+            fired: this.puzzle.fired,
+            ballState: this.puzzle.ballState,
+            aiming: this.launch !== null,
+            trajectoryPoints: this.puzzleFx.trajectoryCount,
+            ball: this.puzzle.ball
+              ? {
+                  id: this.puzzle.ball.id,
+                  pos: this.puzzle.ball.currPos.toArray(),
+                  screen: toScreen(this.puzzle.ball.currPos),
+                  kinematic: this.puzzle.ball.body?.isKinematic() ?? false,
+                }
+              : null,
+          }
+        : null,
+      stashCount: this.stash ? this.stash.scene.bodies.length : null,
       worldGravity: (({ x, y, z }) => [x, y, z])(this.world.gravity),
       tremor: this.tremor ? { t: this.tremor.t } : null,
       tremorWoken: this.tremorWoken,
@@ -1143,6 +1495,7 @@ export class PhysicsEngine {
           isSliced: o.isSliced,
           isNitro: o.isNitro,
           armed: o.armed,
+          role: o.role,
           colorIndex: o.colorIndex,
           color: '#' + o.color.getHexString(THREE.SRGBColorSpace),
           dims: o.form.d.toArray(),
@@ -1179,6 +1532,7 @@ export class PhysicsEngine {
     this.impactRings.dispose()
     this.explosions.dispose()
     this.singularityFx.dispose()
+    this.puzzleFx.dispose()
     this.laser.dispose()
     this.renderer.dispose()
     this.canvas.remove()
@@ -1319,13 +1673,12 @@ export class PhysicsEngine {
     const isDebris = !!init.isDebris
     const { pos, quat } = init
 
-    const bodyDesc = R.RigidBodyDesc.dynamic()
+    const bodyDesc = (init.kinematic ? R.RigidBodyDesc.kinematicPositionBased() : R.RigidBodyDesc.dynamic())
       .setTranslation(pos.x, pos.y, pos.z)
       .setRotation({ x: quat.x, y: quat.y, z: quat.z, w: quat.w })
       .setLinearDamping(spec.linearDamping)
       .setAngularDamping(spec.angularDamping)
       .setCanSleep(true)
-      .setSleeping(!!init.sleeping)
       // Debris are small and slow-ish; skipping CCD keeps big shatters cheap.
       .setCcdEnabled(!isDebris)
     if (init.linvel) bodyDesc.setLinvel(init.linvel.x, init.linvel.y, init.linvel.z)
@@ -1387,12 +1740,15 @@ export class PhysicsEngine {
       armed: false,
       inField: false,
       inCore: false,
+      role: init.role ?? null,
+      unbreakable: !!init.unbreakable,
     }
     this.alive.push(obj)
     this.visuals[init.form.type].push(obj)
     this.colorDirty[init.form.type] = true
     this.byCollider.set(collider.handle, obj)
     this.markActive()
+    if (init.sleeping) this.sleepAfterStep.push(obj)
     this.statsDirty = true
     return obj
   }
@@ -1491,6 +1847,7 @@ export class PhysicsEngine {
     const energyPerKg = 0.5 * v * v
     this.impactLog.push({ id: obj.id, energyPerKg, time: this.simTime })
     if (this.impactLog.length > 48) this.impactLog.shift()
+    if (obj.unbreakable) return
     if (obj.isNitro) {
       if (energyPerKg >= NITRO_TRIGGER_ENERGY_PER_KG) this.queueDetonation(obj, 0)
       return
@@ -1741,6 +2098,7 @@ export class PhysicsEngine {
   }
 
   private placeSingularity(type: SingularityType, pos: THREE.Vector3): void {
+    if (this.puzzle) return
     this.singularity = { type, pos: pos.clone(), pulseT: 0 }
     this.armedSingularity = null
     this.singularityFx.setType(type)
@@ -1924,7 +2282,7 @@ export class PhysicsEngine {
     }
     this.laser.update(now, dt)
 
-    if (this.needsRender || this.animating || this.hasMotion || this.drag || fx) {
+    if (this.needsRender || this.animating || this.hasMotion || this.drag || this.launch || fx) {
       this.updateVisuals(this.frozen ? 1 : this.accumulator / FIXED_DT, dt, time)
       if (this.shadowDirty) {
         this.renderer.shadowMap.needsUpdate = true
@@ -1964,10 +2322,29 @@ export class PhysicsEngine {
       drag.obj.body.setNextKinematicTranslation({ x: _v1.x, y: _v1.y, z: _v1.z })
     }
 
+    // 3b. The slingshot ball is kinematic until fired: it follows the pull (or
+    // returns to the cradle) through the solver, never by moving the mesh.
+    const ball = this.puzzle?.ball
+    if (ball?.body && this.puzzle && this.puzzle.ballState !== 'flying') {
+      const target = this.launch ? this.launch.pouch : PUZZLE.anchor
+      _v1.subVectors(target, ball.currPos)
+      const maxStep = DRAG_MAX_SPEED * FIXED_DT
+      if (_v1.lengthSq() > maxStep * maxStep) _v1.setLength(maxStep)
+      if (_v1.lengthSq() > 1e-10) {
+        _v1.add(ball.currPos)
+        if (ball.body.isSleeping()) ball.body.wakeUp()
+        ball.body.setNextKinematicTranslation({ x: _v1.x, y: _v1.y, z: _v1.z })
+      }
+    }
+
     // 4. Step.
     this.world.step(this.eventQueue)
     this.simTime += FIXED_DT
     this.stepCount++
+    if (this.sleepAfterStep.length) {
+      for (const obj of this.sleepAfterStep) obj.body?.sleep()
+      this.sleepAfterStep = []
+    }
 
     // 5. Impacts → rumble, rings, fracture / detonation triggers.
     this.eventQueue.drainContactForceEvents((event) => {
@@ -2206,6 +2583,13 @@ export class PhysicsEngine {
       }
     }
 
+    // Slingshot bands follow the (interpolated) ball until it is fired.
+    const ball = this.puzzle?.ball
+    if (ball && this.puzzle?.ballState !== 'flying' && ball.dieT === null) {
+      _v1.lerpVectors(ball.prevPos, ball.currPos, alpha)
+      this.puzzleFx.updateBands(_v1)
+    }
+
     // Drag tether follows the interpolated body.
     if (this.drag) {
       const obj = this.drag.obj
@@ -2436,10 +2820,26 @@ export class PhysicsEngine {
   private onPointerDown = (e: PointerEvent): void => {
     const othersDown = this.activePointers.size > 0
     this.activePointers.add(e.pointerId)
-    if (this.drag || this.slice || this.singularityGesture || othersDown) return
+    if (this.drag || this.slice || this.singularityGesture || this.launch || othersDown) return
     if (e.pointerType === 'mouse' && e.button !== 0) return
     // Frozen: every touch belongs to the camera.
     if (this.frozen) return
+
+    // Puzzle mode: the only tool is the slingshot. A touch on the loaded ball pulls
+    // it back; anything else (and any drag once the shot is spent) orbits the camera.
+    if (this.puzzle) {
+      const p = this.puzzle
+      if (p.shots > 0 && p.ballState === 'ready' && this.hitsBall(e.clientX, e.clientY)) {
+        this.claimPointer(e)
+        this.launch = { pointerId: e.pointerId, pouch: PUZZLE.anchor.clone() }
+        p.ballState = 'aiming'
+        p.ball?.body?.wakeUp()
+        this.updateLaunch(e.clientX, e.clientY)
+        haptics.tap()
+        this.notifyPuzzle()
+      }
+      return
+    }
 
     // Singularity gestures take precedence in every mode: drag/tap its core, or place an armed one.
     if (this.singularity && this.hitsSingularity(e.clientX, e.clientY)) {
@@ -2500,6 +2900,12 @@ export class PhysicsEngine {
       for (const ce of samples) this.extendSlice(ce.clientX, ce.clientY)
       return
     }
+    if (this.launch && e.pointerId === this.launch.pointerId) {
+      e.stopImmediatePropagation()
+      const last = samples[samples.length - 1]
+      this.updateLaunch(last.clientX, last.clientY)
+      return
+    }
     const g = this.singularityGesture
     if (g && e.pointerId === g.pointerId) {
       e.stopImmediatePropagation()
@@ -2529,6 +2935,12 @@ export class PhysicsEngine {
     if (this.slice && e.pointerId === this.slice.pointerId) {
       e.stopImmediatePropagation()
       this.endSlice()
+      return
+    }
+    if (this.launch && e.pointerId === this.launch.pointerId) {
+      e.stopImmediatePropagation()
+      if (e.type !== 'pointercancel') this.updateLaunch(e.clientX, e.clientY)
+      this.endLaunch(e.type !== 'pointercancel')
       return
     }
     const g = this.singularityGesture
@@ -2565,6 +2977,9 @@ export class PhysicsEngine {
     } else if (this.singularityGesture && e.pointerId === this.singularityGesture.pointerId) {
       this.activePointers.delete(e.pointerId)
       this.endSingularityGesture(false)
+    } else if (this.launch && e.pointerId === this.launch.pointerId) {
+      this.activePointers.delete(e.pointerId)
+      this.endLaunch(true)
     }
   }
 
@@ -2572,7 +2987,8 @@ export class PhysicsEngine {
     const owned =
       e.pointerId === this.drag?.pointerId ||
       e.pointerId === this.slice?.pointerId ||
-      e.pointerId === this.singularityGesture?.pointerId
+      e.pointerId === this.singularityGesture?.pointerId ||
+      e.pointerId === this.launch?.pointerId
     if (!owned) this.activePointers.delete(e.pointerId)
   }
 
@@ -2582,7 +2998,8 @@ export class PhysicsEngine {
 
   private applyModeToControls(): void {
     // Frozen behaves like Camera mode, plus two-finger pan to inspect the paused scene.
-    const camera = this.mode === 'camera' || this.frozen
+    // Puzzle mode: one finger orbits unless it grabbed the slingshot ball.
+    const camera = this.mode === 'camera' || this.frozen || this.puzzle !== null
     // Grab / Slice: one finger is reserved for the tool; two-finger pinch still zooms.
     // Camera: one finger orbits, two-finger pinch zooms.
     this.controls.touches.ONE = camera ? THREE.TOUCH.ROTATE : null
@@ -2590,7 +3007,8 @@ export class PhysicsEngine {
     this.controls.enablePan = this.frozen
     this.controls.mouseButtons.LEFT = camera ? THREE.MOUSE.ROTATE : null
     this.controls.mouseButtons.RIGHT = THREE.MOUSE.ROTATE
-    this.controls.enabled = !this.drag && !this.slice && !this.singularityGesture
+    // Camera interference safeguard: no orbiting while any tool owns the finger.
+    this.controls.enabled = !this.drag && !this.slice && !this.singularityGesture && !this.launch
   }
 
   private onControlsChange = (): void => {
@@ -2687,6 +3105,7 @@ export class PhysicsEngine {
       if (this.drag) this.endDrag(false)
       if (this.slice) this.endSlice()
       if (this.singularityGesture) this.endSingularityGesture(false)
+      if (this.launch) this.endLaunch(false)
     }
   }
 

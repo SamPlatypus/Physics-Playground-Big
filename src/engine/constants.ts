@@ -1,7 +1,7 @@
 /** Shapes the player can spawn from the toolbar. */
 export type ShapeKind = 'cube' | 'sphere' | 'cylinder' | 'nitro'
 /** Physical "personality" class; sliced halves keep their parent's, fracture debris are 'shard'. */
-export type MaterialClass = ShapeKind | 'shard'
+export type MaterialClass = ShapeKind | 'shard' | 'launcher'
 export type InteractionMode = 'interact' | 'camera' | 'slice'
 export type SingularityType = 'blackhole' | 'repulsor'
 
@@ -236,6 +236,16 @@ export const MATERIAL_SPECS: Record<MaterialClass, MaterialSpec> = {
     restitutionScale: 0.45,
     frictionScale: 1.0,
     rollingResistance: 0,
+  },
+  // Puzzle slingshot ball: heavy, a little bounce, rolls to a stop.
+  launcher: {
+    label: 'Launcher',
+    density: 5,
+    linearDamping: 0.02,
+    angularDamping: 0.25,
+    restitutionScale: 0.5,
+    frictionScale: 0.9,
+    rollingResistance: 0.6,
   },
   // Fracture shards: damped so they settle (and despawn) quickly.
   shard: {

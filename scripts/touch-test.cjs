@@ -826,6 +826,283 @@ function check(name, ok, detail = '') {
   await closeDrawer()
   await clearArena()
 
+  // =====================================================================
+  // Pass 3B-A: Puzzle Mode foundation
+  // =====================================================================
+  const slotsNow = () => page.evaluate(() => [1, 2, 3].map((i) => localStorage.getItem(`pp.scene.${i}`)))
+  const near = (a, b, eps) => a.every((v, i) => Math.abs(v - b[i]) < eps)
+
+  // ---- 1. Stash / restore round-trip (sliced pair; tremor + black hole cleaned up on entry) ----
+  // Non-default sandbox settings to prove they're recorded and put back.
+  await openDrawer('forces')
+  await page.tap('#settings-drawer button[role="radio"]:has-text("Moon")')
+  await openDrawer('environment')
+  await page.locator('#restitution').fill('0.8')
+  await page.locator('#friction').fill('0.2')
+  await closeDrawer()
+  await page.evaluate(() => {
+    const e = window.__playground
+    e.debugSpawnAt('cube', 0, 0.48, 0.6)
+    e.debugSpawnAt('cylinder', 2.2, 0.6, 1.2)
+    e.debugSpawnAt('sphere', -2.2, 0.5, 1.2)
+  })
+  await sleep(2500)
+  await page.tap('button[role="radio"]:has-text("Slice")')
+  s = await snap()
+  const pzCube = s.bodies.find((b) => b.form === 'cube')
+  await swipe(pzCube.screen[0] - 60, pzCube.screen[1] - 70, pzCube.screen[0] + 8, pzCube.screen[1] + 70, 12)
+  await page.tap('button[role="radio"]:has-text("Grab")')
+  await sleep(1200)
+  await page.evaluate(() => {
+    const e = window.__playground
+    e.fracture(e.alive.find((o) => o.form.type === 'sphere'))
+  })
+  await sleep(150)
+  s = await snap()
+  const slotsBefore = await slotsNow()
+  check('puzzle setup: sandbox has a sliced pair, a cylinder and live debris', s.bodies.filter((b) => b.isSliced).length === 2 && s.bodies.some((b) => b.isDebris) && s.bodies.some((b) => b.form === 'cylinder'), s.bodies.map((b) => b.form).join(','))
+  // Active black hole (far corner, high) and an active tremor at the moment of entry.
+  await page.evaluate(() => {
+    const e = window.__playground
+    e.setSingularity('blackhole')
+    e.placeSingularity('blackhole', e.camera.position.clone().set(-3, 6.5, -3))
+  })
+  await sleep(250)
+  await page.evaluate(() => {
+    window.__audio.log.length = 0
+    window.__playground.triggerTremor()
+  })
+  s = await snap()
+  check('puzzle setup: tremor shaking and black-hole drone playing', s.tremor !== null && s.singularity?.type === 'blackhole' && (await aud()).stats.droneActive)
+  await page.tap('button[aria-label="Puzzle mode"]')
+  await sleep(120)
+  s = await snap()
+  a = await aud()
+  const stash = await page.evaluate(() => window.__playground.stash && JSON.parse(JSON.stringify(window.__playground.stash)))
+  check('puzzle entry: switch enters Puzzle mode (no bounce back to Sandbox)', s.puzzle !== null && (await page.getAttribute('button[aria-label="Puzzle mode"]', 'aria-checked')) === 'true' && (await page.evaluate(() => document.documentElement.dataset.game)) === 'puzzle')
+  check('puzzle entry: tremor stopped, horizontal gravity restored', s.tremor === null && s.lastTremor?.end !== null && s.worldGravity[0] === 0 && s.worldGravity[2] === 0, `g=${s.worldGravity.map((v) => v.toFixed(2))}`)
+  check('puzzle entry: black hole dismissed and its drone faded out (not cut)', s.singularity === null && !a.stats.droneActive && a.log.some((e) => e.kind === 'drone-stop' && e.value === 0))
+  check('puzzle entry: unfrozen, gravity locked to Earth, puzzle materials', !s.frozen && Math.abs(s.gravity + 9.81) < 1e-6 && Math.abs(s.worldGravity[1] + 9.81) < 1e-6 && Math.abs(s.restitution - 0.3) < 1e-6 && Math.abs(s.friction - 0.7) < 1e-6, `g ${s.gravity} e ${s.restitution} µ ${s.friction}`)
+  check('puzzle entry: stash holds the sandbox in memory — debris skipped, sliced sizes kept', stash && stash.scene.bodies.length === 3 && !stash.scene.bodies.some((b) => b.type === 'shard') && stash.scene.bodies.filter((b) => b.isSliced && Math.min(...b.dimensions) < 0.47).length === 2 && Math.abs(stash.gravity + 1.62) < 1e-6 && Math.abs(stash.restitution - 0.8) < 1e-6 && Math.abs(stash.friction - 0.2) < 1e-6, stash && `${stash.scene.bodies.length} bodies, g ${stash.gravity}, e ${stash.restitution}, µ ${stash.friction}`)
+  check('puzzle entry: sandbox cleared, test range built (3 blocks + ball)', s.bodies.length === 4 && s.bodies.filter((b) => b.role === 'block').length === 3 && s.bodies.filter((b) => b.role === 'ball').length === 1, s.bodies.map((b) => b.role).join(','))
+  check('puzzle entry: save slots untouched, user settings untouched', JSON.stringify(await slotsNow()) === JSON.stringify(slotsBefore) && (await page.evaluate(() => [localStorage.getItem('pp.gravity'), localStorage.getItem('pp.restitution'), localStorage.getItem('pp.friction')].join(','))) === '"moon",0.8,0.2')
+  await page.screenshot({ path: path.join(OUT, '40-puzzle-entry.png') })
+
+  // ---- 2. Nothing breaks while the stack settles before the shot ----
+  const blocks0 = s.bodies.filter((b) => b.role === 'block')
+  check('puzzle stack: blocks start asleep, stacked on the pedestal', blocks0.every((b) => b.sleeping) && blocks0.every((b) => Math.abs(b.pos[0]) < 0.05 && Math.abs(b.pos[2] + 1.6) < 0.05) && blocks0.map((b) => b.pos[1]).sort((x, y) => x - y).every((y, i, arr) => i === 0 || y - arr[i - 1] > 0.9), JSON.stringify(blocks0.map((b) => b.pos.map((v) => +v.toFixed(2)))))
+  await sleep(3000)
+  s = await snap()
+  const blocks1 = s.bodies.filter((b) => b.role === 'block')
+  check('puzzle stack: 3 s later still 3 intact blocks, no debris, nothing moved', blocks1.length === 3 && !s.bodies.some((b) => b.isDebris) && blocks1.every((b) => near(b.pos, blocks0.find((x) => x.id === b.id).pos, 0.01)) && s.puzzle.shots === 1, JSON.stringify(blocks1.map((b) => b.pos.map((v) => +v.toFixed(3)))))
+  const hardHit = await page.evaluate(() => {
+    // Wake the stack and smack the top block: it still must not shatter before the first shot.
+    const e = window.__playground
+    const top = e.alive.filter((o) => o.role === 'block').sort((x, y) => y.currPos.y - x.currPos.y)[0]
+    top.body.wakeUp()
+    top.body.setLinvel({ x: 0, y: -14, z: 0 }, true)
+    return top.id
+  })
+  await sleep(1500)
+  s = await snap()
+  check('puzzle stack: unbreakable until the first shot (a 14 m/s slam doesn\'t fracture it)', s.bodies.filter((b) => b.role === 'block').length === 3 && !s.bodies.some((b) => b.isDebris) && s.bodies.some((b) => b.id === hardHit))
+
+  // ---- 3. Locked tools ----
+  await page.tap('button[aria-label="Reset puzzle"]')
+  await sleep(300)
+  const ui = await page.evaluate(() => ({
+    spawn: document.querySelectorAll('button[aria-label^="Spawn"]').length,
+    touchTools: document.querySelectorAll('[aria-label="Touch tool"]').length,
+    forces: document.querySelectorAll('button[aria-label="Forces drawer"]').length,
+    clear: document.querySelectorAll('button[aria-label="Clear all bodies"]').length,
+    freeze: document.querySelectorAll('button[aria-label="Freeze physics"]').length,
+  }))
+  check('puzzle locks: spawner, Grab/Slice, Forces, Clear All and Freeze are hidden', Object.values(ui).every((n) => n === 0), JSON.stringify(ui))
+  await openDrawer('tools')
+  const tools = await page.evaluate(() => ({
+    tabs: [...document.querySelectorAll('#settings-drawer [role="tab"]')].map((t) => t.textContent),
+    save: [1, 2, 3].map((i) => document.querySelector(`button[aria-label="Save to slot ${i}"]`).disabled),
+    load: [1, 2, 3].map((i) => document.querySelector(`button[aria-label="Load slot ${i}"]`).disabled),
+  }))
+  await page.tap('button[aria-label="Save to slot 2"]', { force: true })
+  await page.tap('button[aria-label="Load slot 1"]', { force: true })
+  await sleep(250)
+  s = await snap()
+  check('puzzle locks: Save/Load disabled and inert, no Forces tab', tools.save.every(Boolean) && tools.load.every(Boolean) && !tools.tabs.includes('Forces') && JSON.stringify(await slotsNow()) === JSON.stringify(slotsBefore) && s.bodies.length === 4 && !s.frozen, JSON.stringify(tools))
+  await openDrawer('environment')
+  const sliders = await page.evaluate(() => ['#restitution', '#friction'].map((q) => document.querySelector(q).disabled))
+  check('puzzle locks: bounce / friction sliders disabled', sliders.every(Boolean))
+  const engineLocks = await page.evaluate(() => {
+    const e = window.__playground
+    const n0 = e.alive.length
+    e.spawn('cube')
+    e.spawn('nitro')
+    e.clearAll()
+    e.setSingularity('blackhole')
+    const quake = e.triggerTremor()
+    window.dispatchEvent(new DeviceMotionEvent('devicemotion', { acceleration: { x: 30, y: 0, z: 0 }, interval: 16 }))
+    e.setFrozen(true)
+    const loaded = e.loadScene(JSON.parse(localStorage.getItem('pp.scene.1')))
+    e.setGravity(0)
+    e.setMaterial(1, 0)
+    const s = e.debugSnapshot()
+    return { n0, n: e.alive.length, quake, loaded, tremor: s.tremor, sing: s.singularity, armed: s.armedSingularity, frozen: s.frozen, g: s.gravity, e: s.restitution, mu: s.friction, stashG: e.stash.gravity }
+  })
+  check('puzzle locks: spawn, Clear All, singularity, tremor (button + shake), freeze and load are refused', engineLocks.n === engineLocks.n0 && engineLocks.n === 4 && !engineLocks.quake && engineLocks.loaded === 0 && engineLocks.tremor === null && engineLocks.sing === null && engineLocks.armed === null && !engineLocks.frozen, JSON.stringify(engineLocks))
+  check('puzzle locks: setting changes while in Puzzle go to the stash, physics stays fixed', Math.abs(engineLocks.g + 9.81) < 1e-6 && Math.abs(engineLocks.e - 0.3) < 1e-6 && Math.abs(engineLocks.mu - 0.7) < 1e-6 && engineLocks.stashG === 0, JSON.stringify(engineLocks))
+  await page.evaluate(() => {
+    // Put the stashed values back.
+    window.__playground.setGravity(-1.62)
+    window.__playground.setMaterial(0.8, 0.2)
+  })
+  // Slice tool can't be used: even with slice mode set, a swipe across the stack only orbits.
+  await closeDrawer()
+  await page.evaluate(() => window.__playground.setMode('slice'))
+  s = await snap()
+  const stackTop = s.bodies.filter((b) => b.role === 'block').sort((x, y) => y.pos[1] - x.pos[1])[0]
+  const camSlice = s.camera
+  await swipe(stackTop.screen[0] - 70, stackTop.screen[1] - 40, stackTop.screen[0] + 70, stackTop.screen[1] + 40, 12)
+  await sleep(300)
+  s = await snap()
+  check('puzzle locks: slicing disabled (a swipe across the stack orbits, cuts nothing)', !s.slicing && !s.bodies.some((b) => b.isSliced) && s.bodies.length === 4 && JSON.stringify(s.camera) !== JSON.stringify(camSlice))
+  await page.evaluate(() => {
+    window.__playground.setMode('interact')
+    window.__playground.resetCamera()
+  })
+  await sleep(400)
+  // Still available: theme, mute, photo, camera orbit.
+  await openDrawer('environment')
+  await page.tap('button[aria-label="Neon Synth theme"]')
+  await sleep(250)
+  const themed = (await snap()).theme
+  await page.tap('button[aria-label="Industrial theme"]')
+  await closeDrawer()
+  await page.tap('button[aria-label="Mute sound"]')
+  await sleep(100)
+  const mutedNow = await page.evaluate(() => window.__audio.muted)
+  await page.tap('button[aria-label="Mute sound"]')
+  await sleep(100)
+  check('puzzle allows: theme switch and mute', themed === 'neon' && mutedNow && !(await page.evaluate(() => window.__audio.muted)))
+  await openDrawer('tools')
+  await page.tap('button[aria-label="Take snapshot"]')
+  await page.waitForSelector('[role="dialog"][aria-label="Snapshot preview"] img', { timeout: 5000 })
+  const pzShot = await analysePng('[data-testid="snapshot-image"]')
+  check('puzzle allows: photo mode', pzShot && pzShot.signature === PNG_SIG && pzShot.std > 8, pzShot && `${(pzShot.size / 1024).toFixed(0)} KB`)
+  await page.tap('button[aria-label="Close snapshot"]')
+  await closeDrawer()
+  s = await snap()
+  const camOrbit = s.camera
+  const vwNow = await page.evaluate(() => window.innerWidth)
+  await swipe(vwNow * 0.15, 260, vwNow * 0.6, 270, 10)
+  await sleep(300)
+  s = await snap()
+  check('puzzle allows: camera orbit on empty space', JSON.stringify(s.camera) !== JSON.stringify(camOrbit) && !s.puzzle.aiming && s.puzzle.shots === 1)
+  await page.evaluate(() => window.__playground.resetCamera())
+  await sleep(500)
+
+  // ---- 4. Launcher: drag back, arc, release fires once; Reset reloads ----
+  s = await snap()
+  const anchorPos = s.puzzle.ball.pos
+  const blocksBefore = s.bodies.filter((b) => b.role === 'block')
+  const [bx, by] = s.puzzle.ball.screen
+  const camLaunch = s.camera
+  await resetVib()
+  await page.evaluate(() => (window.__audio.log.length = 0))
+  await touch('touchStart', bx, by)
+  await sleep(60)
+  s = await snap()
+  check('launcher: touching the ball starts aiming and disables camera orbit', s.puzzle.aiming && s.puzzle.ballState === 'aiming' && s.controlsEnabled === false)
+  for (let i = 1; i <= 12; i++) {
+    await touch('touchMove', bx, by + i * 9)
+    await sleep(16)
+  }
+  await sleep(150)
+  s = await snap()
+  const hint = await page.locator('[data-testid="puzzle-hint"]').innerText()
+  check('launcher: dragging pulls the ball back on the aim plane and shows the dashed arc', s.puzzle.ball.kinematic && s.puzzle.ball.pos[2] > anchorPos[2] + 0.4 && s.puzzle.ball.pos[1] < anchorPos[1] && s.puzzle.trajectoryPoints > 4 && near(s.camera, camLaunch, 1e-3), `cam Δ ${s.camera.map((v, i) => (v - camLaunch[i]).toFixed(4))}, kinematic ${s.puzzle.ball.kinematic}, ball ${s.puzzle.ball.pos.map((v) => v.toFixed(2))}, arc ${s.puzzle.trajectoryPoints} pts`)
+  check('launcher: hint updates while aiming', /Let go to fire/i.test(hint), hint)
+  await page.screenshot({ path: path.join(OUT, '41-puzzle-aiming.png') })
+  await touch('touchEnd', 0, 0)
+  await sleep(60)
+  s = await snap()
+  const ballV = s.bodies.find((b) => b.role === 'ball')
+  const lv = await vibs()
+  const launchLog = (await aud()).log.filter((e) => e.kind === 'launch')
+  const counter = await page.getAttribute('[data-testid="shot-counter"]', 'aria-label')
+  check('launcher: release fires the ball (dynamic, flying toward the stack)', !s.puzzle.aiming && s.puzzle.ballState === 'flying' && !ballV.kinematic && ballV.vel[2] < -5 && s.controlsEnabled === true && s.puzzle.trajectoryPoints === 0, `v=${ballV.vel.map((v) => v.toFixed(1))}`)
+  check('launcher: shot counter goes 1/1 → 0/1', s.puzzle.shots === 0 && counter === '0 of 1 shots left', counter)
+  check('launcher: launch sound and a short haptic', launchLog.length === 1 && launchLog[0].voiced && lv.some((v) => v.p === 25), JSON.stringify(lv.map((v) => v.p)))
+  w = await waitFor((x) => x.bodies.filter((b) => b.role === 'block').some((b) => !near(b.pos, blocksBefore.find((o) => o.id === b.id)?.pos ?? b.pos, 0.3)), 4000)
+  check('launcher: the shot reaches the stack', w.s.bodies.filter((b) => b.role === 'block').some((b) => !near(b.pos, blocksBefore.find((o) => o.id === b.id)?.pos ?? b.pos, 0.3)), `${w.ms} ms`)
+  await sleep(1500)
+  s = await snap()
+  const camAfter = s.camera
+  const ballNow = s.bodies.find((b) => b.role === 'ball')
+  await swipe(bx, by, bx, by + 100, 10) // where the ball sat
+  if (ballNow) await swipe(ballNow.screen[0], ballNow.screen[1], ballNow.screen[0], ballNow.screen[1] + 100, 10) // where the ball is now
+  await sleep(200)
+  s = await snap()
+  check('launcher: further drags are ignored (no aiming, shots stay 0/1)', !s.puzzle.aiming && s.puzzle.shots === 0 && s.puzzle.ballState === 'flying' && s.puzzle.trajectoryPoints === 0 && JSON.stringify(s.camera) !== JSON.stringify(camAfter))
+  await page.evaluate(() => window.__playground.resetCamera())
+  await sleep(400)
+  await page.tap('button[aria-label="Reset puzzle"]')
+  await sleep(200)
+  s = await snap()
+  const resetBlocks = s.bodies.filter((b) => b.role === 'block')
+  const counter2 = await page.getAttribute('[data-testid="shot-counter"]', 'aria-label')
+  check('reset: stack rebuilt asleep at its start positions, no debris', resetBlocks.length === 3 && resetBlocks.every((b) => b.sleeping) && !s.bodies.some((b) => b.isDebris) && s.bodies.length === 4 && blocks0.every((b0) => resetBlocks.some((b) => near(b.pos, b0.pos, 0.01))))
+  check('reset: shot reloaded (1/1, ball kinematic in the cradle)', s.puzzle.shots === 1 && s.puzzle.ballState === 'ready' && !s.puzzle.fired && s.puzzle.ball.kinematic && near(s.puzzle.ball.pos, anchorPos, 0.01) && counter2 === '1 of 1 shots left', counter2)
+  // A tiny pull is a cancel, not a shot.
+  const [rx, ry] = s.puzzle.ball.screen
+  await swipe(rx, ry, rx, ry + 8, 3)
+  await sleep(250)
+  s = await snap()
+  check('reset: the reloaded shot can be aimed again; a tiny pull cancels without firing', s.puzzle.shots === 1 && s.puzzle.ballState === 'ready' && s.puzzle.ball.kinematic)
+
+  // ---- 5. Exit restores the sandbox through the load path ----
+  await page.evaluate(() => {
+    const e = window.__playground
+    const orig = e.loadScene
+    window.__loadCalls = []
+    e.loadScene = function (scene) {
+      const n = orig.call(this, scene)
+      window.__loadCalls.push({ n, bodies: this.debugSnapshot().bodies, frozenAfterLoad: this.isFrozen })
+      return n
+    }
+  })
+  await page.tap('button[aria-label="Exit puzzle"]')
+  await sleep(150)
+  s = await snap()
+  const loadCalls = await page.evaluate(() => window.__loadCalls)
+  await page.evaluate(() => delete window.__playground.loadScene)
+  const restored = loadCalls[0]?.bodies ?? []
+  const restoredMatch =
+    restored.length === stash.scene.bodies.length &&
+    stash.scene.bodies.every((sb) => restored.some((b) => b.form === sb.type && b.isSliced === sb.isSliced && b.dims.every((d, i) => Math.abs(d - sb.dimensions[i]) < 1e-6) && near(b.pos, sb.position, 1e-4)))
+  check('puzzle exit: sandbox restored via the existing load path (same shapes, cut sizes, positions)', loadCalls.length === 1 && restoredMatch && restored.filter((b) => b.isSliced).length === 2 && !restored.some((b) => b.isDebris || b.role), `${loadCalls.length} load call(s), ${restored.length} bodies`)
+  check('puzzle exit: user gravity, bounce and friction put back; stash released', Math.abs(s.gravity + 1.62) < 1e-6 && Math.abs(s.restitution - 0.8) < 1e-6 && Math.abs(s.friction - 0.2) < 1e-6 && s.stashCount === null && s.puzzle === null, `g ${s.gravity} e ${s.restitution} µ ${s.friction}`)
+  check('puzzle exit: running again (sandbox was live at entry) and Exit tap did not hit Clear All', !s.frozen && s.bodies.length === stash.scene.bodies.length)
+  check('puzzle exit: sandbox HUD, deck and save slots back, slots unchanged', (await page.locator('button[aria-label="Clear all bodies"]').count()) === 1 && (await page.locator('button[aria-label="Spawn Cube"]').count()) === 1 && JSON.stringify(await slotsNow()) === JSON.stringify(slotsBefore) && (await page.evaluate(() => document.documentElement.dataset.game)) === 'sandbox')
+  // A frozen sandbox comes back frozen (Puzzle itself always runs).
+  await page.tap('button[aria-label="Freeze physics"]')
+  await sleep(100)
+  await page.tap('button[aria-label="Puzzle mode"]')
+  await sleep(150)
+  const fz1 = (await snap()).frozen
+  await page.tap('button[aria-label="Exit puzzle"]')
+  await sleep(150)
+  s = await snap()
+  check('puzzle exit: a frozen sandbox is unfrozen for Puzzle and comes back frozen', !fz1 && s.frozen && s.bodies.length === stash.scene.bodies.length)
+  await page.tap('button[aria-label="Freeze physics"]')
+  // Back to default settings for the remaining checks.
+  await openDrawer('forces')
+  await page.tap('#settings-drawer button[role="radio"]:has-text("Earth")')
+  await openDrawer('environment')
+  await page.locator('#restitution').fill('0.35')
+  await page.locator('#friction').fill('0.6')
+  await closeDrawer()
+  await clearArena()
+
   // ---- Viewport: no page scroll / overscroll ----
   const css = await page.evaluate(() => ({
     canvasTouch: getComputedStyle(document.querySelector('canvas')).touchAction,
@@ -881,6 +1158,44 @@ function check(name, ok, detail = '') {
     })
     check(`HUD: single row, no wrap at ${vp.name}`, hud.height <= 50 && hud.oneRow && hud.sameLine && hud.buttons === 3 && !hud.clipped && !hud.pageOverflow, JSON.stringify(hud))
     await p2.screenshot({ path: path.join(OUT, `32-hud-${vp.width}x${vp.height}.png`) })
+
+    // Puzzle HUD + deck: one row each at the same sizes (entered with the full 150-body sandbox stashed).
+    await p2.tap('button[aria-label="Puzzle mode"]')
+    await sleep(500)
+    const pz = await p2.evaluate(() => {
+      const panel = document.querySelector('header .hud-panel')
+      const r = panel.getBoundingClientRect()
+      const badge = panel.querySelector(':scope > div')
+      const buttons = [...panel.querySelectorAll('button')].map((b) => b.getBoundingClientRect())
+      const deck = document.querySelector('nav[aria-label="Puzzle controls"] .hud-panel')
+      const dr = deck.getBoundingClientRect()
+      const kids = [...deck.children].map((el) => el.getBoundingClientRect())
+      const hint = deck.querySelector('[data-testid="puzzle-hint"]')
+      const deckH = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--deck-h'))
+      return {
+        height: r.height,
+        sameLine: buttons.every((b) => Math.abs(b.top - buttons[0].top) < 1 && b.top >= r.top && b.bottom <= r.bottom),
+        labels: [...panel.querySelectorAll('button')].map((b) => b.getAttribute('aria-label')),
+        clipped: badge.scrollWidth > badge.clientWidth + 1,
+        text: badge.innerText.replace(/\s+/g, ' '),
+        deckHeight: dr.height,
+        deckOneRow: kids.every((k) => Math.abs(k.top - kids[0].top) < 1 && k.right <= dr.right + 0.5),
+        deckFitsVar: dr.height + 6 <= deckH,
+        stashCount: window.__playground.debugSnapshot().stashCount,
+        hintClipped: hint.scrollWidth > hint.clientWidth + 1,
+        pageOverflow: document.documentElement.scrollWidth > window.innerWidth || document.documentElement.scrollHeight > window.innerHeight,
+      }
+    })
+    check(
+      `Puzzle HUD + deck: single row each at ${vp.name}`,
+      pz.height <= 50 && pz.sameLine && pz.labels.join(',') === 'Mute sound,Reset puzzle,Exit puzzle' && !pz.clipped && /SHOTS\s*1\/1/i.test(pz.text) && pz.deckOneRow && pz.deckHeight <= 74 && pz.deckFitsVar && !pz.hintClipped && !pz.pageOverflow,
+      JSON.stringify(pz),
+    )
+    await p2.screenshot({ path: path.join(OUT, `42-puzzle-hud-${vp.width}x${vp.height}.png`) })
+    await p2.tap('button[aria-label="Exit puzzle"]')
+    await sleep(400)
+    const back = await p2.evaluate(() => window.__playground.debugSnapshot().bodies.filter((b) => !b.isDebris).length)
+    check(`Puzzle exit restores the full stashed sandbox at ${vp.name}`, pz.stashCount >= 100 && back === pz.stashCount, `${back} restored of ${pz.stashCount} stashed`)
     await ctx2.close()
   }
 

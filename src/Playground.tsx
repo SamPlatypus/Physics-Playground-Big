@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   PhysicsEngine,
   type EngineStats,
+  type PuzzleUiState,
   type RapierApi,
   type SavedScene,
   type SingularityState,
@@ -20,6 +21,7 @@ import { haptics } from './engine/haptics'
 import { DEFAULT_THEME, THEMES, isThemeId, peekColorIndex, type ThemeId } from './engine/themes'
 import { usePersistentState } from './hooks/usePersistentState'
 import { Hud } from './components/Hud'
+import { PuzzleHud } from './components/PuzzleHud'
 import { ControlDeck, type DrawerTab } from './components/ControlDeck'
 import { SettingsDrawer, type SlotMeta } from './components/SettingsDrawer'
 import { PhotoModal } from './components/PhotoModal'
@@ -48,6 +50,14 @@ const MODE_TOASTS: Record<InteractionMode, string> = {
 const SINGULARITY_NAMES: Record<SingularityType, string> = {
   blackhole: 'black hole',
   repulsor: 'repulsor',
+}
+
+const PUZZLE_OFF: PuzzleUiState = { active: false, shots: 0, maxShots: 1, ballState: 'ready' }
+
+function puzzleHintFor(p: PuzzleUiState): string {
+  if (p.ballState === 'aiming') return 'Let go to fire · slide sideways to aim'
+  if (p.shots > 0) return 'Pull the ball back · release to fire'
+  return 'Out of shots · tap Reset to try again'
 }
 
 const SLOT_COUNT = 3
@@ -96,6 +106,7 @@ export default function Playground({ rapier }: PlaygroundProps) {
   const [flashKey, setFlashKey] = useState(0)
   const [toast, setToast] = useState<{ key: number; text: string } | null>(null)
   const [dragging, setDragging] = useState(false)
+  const [puzzle, setPuzzle] = useState<PuzzleUiState>(PUZZLE_OFF)
 
   // Latest settings, read once when the engine boots (later changes go through setters).
   const initial = useRef({ gravity, restitution, friction, mode, destructible, theme })
@@ -121,6 +132,7 @@ export default function Playground({ rapier }: PlaygroundProps) {
       onSingularityChange: setSingularity,
       onFrozenChange: setFrozen,
       onTremorChange: setTremorActive,
+      onPuzzleChange: setPuzzle,
       onDragChange: (d) => {
         setDragging(d)
         if (d) setHasGrabbed(true)
@@ -173,6 +185,11 @@ export default function Playground({ rapier }: PlaygroundProps) {
     document.documentElement.dataset.theme = theme
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', THEMES[theme].background)
   }, [theme])
+
+  // Lets CSS size the deck for the active game mode (Puzzle uses a single row).
+  useEffect(() => {
+    document.documentElement.dataset.game = puzzle.active ? 'puzzle' : 'sandbox'
+  }, [puzzle.active])
 
   // While a drawer is open, slide/zoom the arena into the area it leaves uncovered:
   // the strip above it on phones, or the space beside it on wide/landscape screens.
@@ -266,7 +283,7 @@ export default function Playground({ rapier }: PlaygroundProps) {
   const saveSlot = useCallback(
     (slot: number) => {
       const engine = engineRef.current
-      if (!engine) return
+      if (!engine || engine.isPuzzle) return
       const scene = engine.serializeScene()
       try {
         localStorage.setItem(slotKey(slot), JSON.stringify(scene))
@@ -283,7 +300,7 @@ export default function Playground({ rapier }: PlaygroundProps) {
   const loadSlot = useCallback(
     (slot: number) => {
       const engine = engineRef.current
-      if (!engine) return
+      if (!engine || engine.isPuzzle) return
       try {
         const raw = localStorage.getItem(slotKey(slot))
         if (!raw) return
@@ -306,12 +323,35 @@ export default function Playground({ rapier }: PlaygroundProps) {
     else showToast('Snapshot failed on this device')
   }, [showToast])
 
+  const togglePuzzle = useCallback(() => {
+    const engine = engineRef.current
+    if (!engine) return
+    haptics.tick()
+    if (engine.isPuzzle) {
+      engine.exitPuzzle()
+      showToast('Sandbox restored')
+    } else if (engine.enterPuzzle()) {
+      // The Forces drawer doesn't exist in Puzzle mode; close whatever is open.
+      setDrawer(null)
+      showToast('Puzzle · knock the stack off its pedestal')
+    }
+  }, [showToast])
+
+  const resetPuzzle = useCallback(() => {
+    engineRef.current?.resetPuzzle()
+    haptics.tick()
+    showToast('Stack rebuilt · shot reloaded')
+  }, [showToast])
+
   const toggleDrawer = useCallback((tab: DrawerTab) => setDrawer((cur) => (cur === tab ? null : tab)), [])
 
   const nextColor = THEMES[theme].shapes[peekColorIndex()]
 
+  // Sandbox hints only; Puzzle mode shows its instructions in the deck.
   let hint: string | null = null
-  if (singularity.type && !singularity.placed) hint = `Tap inside the arena to place the ${SINGULARITY_NAMES[singularity.type]}`
+  if (puzzle.active) {
+    // no floating hint
+  } else if (singularity.type && !singularity.placed) hint = `Tap inside the arena to place the ${SINGULARITY_NAMES[singularity.type]}`
   else if (stats.bodies === 0) hint = 'Tap a shape below to spawn it'
   else if (!hasGrabbed && mode === 'interact' && !drawer && !frozen) hint = 'Touch & drag a shape — let go to fling'
 
@@ -333,17 +373,28 @@ export default function Playground({ rapier }: PlaygroundProps) {
         </div>
       )}
 
-      <Hud
-        fps={stats.fps}
-        bodies={stats.bodies}
-        debris={stats.debris}
-        max={stats.max}
-        muted={muted}
-        onMute={() => setMuted((m) => !m)}
-        frozen={frozen}
-        onFreeze={toggleFreeze}
-        onClear={clearAll}
-      />
+      {puzzle.active ? (
+        <PuzzleHud
+          shots={puzzle.shots}
+          maxShots={puzzle.maxShots}
+          muted={muted}
+          onMute={() => setMuted((m) => !m)}
+          onReset={resetPuzzle}
+          onExit={togglePuzzle}
+        />
+      ) : (
+        <Hud
+          fps={stats.fps}
+          bodies={stats.bodies}
+          debris={stats.debris}
+          max={stats.max}
+          muted={muted}
+          onMute={() => setMuted((m) => !m)}
+          frozen={frozen}
+          onFreeze={toggleFreeze}
+          onClear={clearAll}
+        />
+      )}
 
       {frozen && (
         <div
@@ -404,6 +455,7 @@ export default function Playground({ rapier }: PlaygroundProps) {
         hapticsSupported={haptics.supported}
         onHaptics={setHapticsOn}
         onResetCamera={() => engineRef.current?.resetCamera()}
+        puzzle={puzzle.active}
       />
 
       <ControlDeck
@@ -413,6 +465,9 @@ export default function Playground({ rapier }: PlaygroundProps) {
         nextColor={nextColor}
         drawer={drawer}
         onDrawer={toggleDrawer}
+        puzzle={puzzle.active}
+        onTogglePuzzle={togglePuzzle}
+        puzzleHint={puzzleHintFor(puzzle)}
       />
 
       {photo && <PhotoModal blob={photo} onClose={() => setPhoto(null)} />}

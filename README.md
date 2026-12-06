@@ -4,6 +4,8 @@ A mobile-first, offline-ready 3D rigid-body sandbox tuned for Android phones. Sp
 
 You can also shake the phone (or press Tremor) for an earthquake, freeze time and orbit around the moment, save a scene and reload it later, and take a snapshot. Every sound is synthesised live, and four colour themes restyle the whole arena.
 
+**Puzzle mode** (foundation) swaps the sandbox for a test range: a 3-block stack on a pedestal and a slingshot with one heavy ball. Pull it back, aim along the dashed arc, and let go. Your sandbox is kept in memory and comes back exactly as it was when you exit. Levels, win/loss and progression come in a later pass.
+
 **Stack:** React 19 · Tailwind CSS 4 · Lucide icons · Three.js · [Rapier](https://rapier.rs) (`@dimforge/rapier3d-compat`, WASM) · Vite + `vite-plugin-pwa`
 
 ```bash
@@ -21,8 +23,8 @@ To try it on an Android phone, open the dev server's network URL in Chrome. For 
 | --- | --- |
 | **Boot** | `await RAPIER.init()` runs behind a loading spinner, and the simulation only mounts once the WASM runtime and the 3D bundle are both ready. A WebGL check and a retry path cover failures. |
 | **Arena** | 8 × 8 × 8 m glass box: lit floor with an anti-aliased glowing grid, fresnel glass walls and ceiling (the ceiling contains inverted gravity), a glowing edge frame, and one shadow-casting directional light. |
-| **HUD** | One row that never wraps, even at 360 px or on a short landscape screen. On the left, a compact `FPS • count/150` badge, plus a debris count and a recycle icon at the cap. On the right, 32 px **Mute**, **Freeze** and **Clear** buttons, each with a 44 px touch area. |
-| **Control deck** | Two thumb-height rows at the bottom. The top row picks the touch tool (**Grab · Camera · Slice**) and opens the **Forces**, **World** (Environment) and **Tools** drawers. The bottom row is the spawner (**Cube · Sphere · Cylinder · Nitro**): tap for one, hold to keep spawning. It fits a 360 px screen without overlap, and collapses to a single strip on short landscape screens. |
+| **HUD** | One row that never wraps, even at 360 px or on a short landscape screen. On the left, a compact `FPS • count/150` badge, plus a debris count and a recycle icon at the cap. On the right, 32 px **Mute**, **Freeze** and **Clear** buttons, each with a 44 px touch area. In Puzzle mode the same row shows **SHOTS 1/1** with **Mute**, **Reset** and **Exit**. |
+| **Control deck** | Two thumb-height rows at the bottom. The top row picks the touch tool (**Grab · Camera · Slice**) and opens the **Forces**, **World** (Environment) and **Tools** drawers. The bottom row starts with the **Sandbox / Puzzle** switch, followed by the spawner (**Cube · Sphere · Cylinder · Nitro**): tap for one, hold to keep spawning. It fits a 360 px screen without overlap, and collapses to a single strip on short landscape screens. In Puzzle mode the deck is a single row: the switch, an instruction, and the **World** and **Tools** drawers. |
 | **Touch tools** | *Grab*: one finger grabs, drags and flings bodies. *Camera*: one finger orbits. *Slice*: one finger draws a laser. Two-finger pinch zooms in every tool. |
 | **Shattering** | A hard enough impact (a ~6 m drop, a hard throw, or a nearby blast) shatters a shape into 4–6 faceted debris shards. Toggle it with **Destructible** in the Forces drawer. |
 | **Laser slicing** | Swipe in Slice mode to cut every shape the beam crosses: cubes become two prisms, spheres two hemispheres, and cylinders two shorter cylinders or two half-cylinders. The beam leaves a glowing trail and sparks. |
@@ -35,8 +37,9 @@ To try it on an Android phone, open the dev server's network URL in Chrome. For 
 | **Freeze** | Stops `world.step()` while rendering continues: orbit, pinch and two-finger pan around the paused moment. Sounds and the singularity drone cut out immediately. |
 | **Save / load** | Three `localStorage` slots. Debris is never saved; sliced halves keep their cut shape. A loaded scene comes back frozen with zero velocity, and bodies that were at rest come back asleep. |
 | **Snapshot** | Renders a clean full-frame image, encodes it as PNG, and opens a preview with **Download** (and **Share** where the browser supports sharing files). |
-| **Haptics** | `navigator.vibrate`: 10 ms spawn tick; 15 ms grab and slice taps; 30 ms fling; 20 ms collision rumble (at most once every 120 ms); `[40, 30, 80]` per explosion (at most once every 200 ms); the tremor pattern. It no-ops where unsupported and can be toggled in Tools. |
+| **Haptics** | `navigator.vibrate`: 10 ms spawn tick; 15 ms grab and slice taps; 30 ms fling; 25 ms slingshot launch; 20 ms collision rumble (at most once every 120 ms); `[40, 30, 80]` per explosion (at most once every 200 ms); the tremor pattern. It no-ops where unsupported and can be toggled in Tools. |
 | **Offline** | A Workbox service worker precaches everything (about 5 MB, mostly Rapier's inlined WASM). Updates prompt instead of auto-reloading, so a running simulation is never wiped. |
+| **Puzzle mode** | A test range for the coming puzzle levels:<br>• a fixed pedestal with 3 stacked blocks that start asleep and can't break until the first shot<br>• a heavy ball (4 kg) in a slingshot on a launch pad<br>Touch the ball and drag back: it moves on a fixed aim plane through the launch point, the rubber bands stretch, camera orbit is off, and a dashed arc previews the flight. Let go to fire, with a twang and a 25 ms buzz. You get one shot (**1/1 → 0/1**); further drags just orbit the camera. **Reset** rebuilds the stack and reloads the shot. Spawning, slicing, singularities, Tremor, Freeze, Clear All and Save/Load are off; theme, Mute, Snapshot and camera orbit still work. |
 | **Persistence** | Gravity, sliders, touch tool, theme, Mute, and the Destructible and Haptics toggles are remembered in `localStorage`, alongside the save slots. If storage is unavailable the app still works, with in-memory settings. |
 
 ## How the key safeguards work
@@ -85,7 +88,7 @@ All physics and rendering live in `src/engine/PhysicsEngine.ts`, outside React. 
   - A cluster therefore rolls off as a wave, and no single frame computes more than one explosion.
   - The explosion haptic is throttled to once every 200 ms, and collision rumbles stay quiet briefly afterwards so they don't cut the pattern short.
   - Each blast's fireball, smoke and flash are cleared after 500 ms.
-- **Taps that can't be swallowed.** HUD and dock buttons act on a clean pointer tap rather than waiting for the browser's synthesized `click`. In testing, Chrome sometimes dropped that click when a tap landed about 200 ms after a fast swipe on the arena. `click` still works for keyboards and screen readers, de-duplicated so nothing fires twice.
+- **Taps that can't be swallowed.** HUD and dock buttons act on a clean pointer tap rather than waiting for the browser's synthesized `click`. In testing, Chrome sometimes dropped that click when a tap landed about 200 ms after a fast swipe on the arena. `click` still works for keyboards and screen readers, de-duplicated so nothing fires twice. The de-duplication is shared by every button: a tap that swaps the UI (Sandbox ⇄ Puzzle puts a different button in the same spot, such as **Exit puzzle** → **Clear all**) can't let its trailing `click` land on the newly mounted button.
 
 ## Phase 3A: sound, tremors, themes, freeze and saves
 
@@ -117,6 +120,16 @@ All physics and rendering live in `src/engine/PhysicsEngine.ts`, outside React. 
   - Loading validates each record, rebuilds bodies through the normal body-creation path, and freezes the simulation.
 - **Photo capture.** The engine clears any drawer framing and hides the drag tether. It calls `renderer.render()` immediately before `canvas.toBlob()` in the same task, so the drawing buffer is guaranteed to hold that frame, then restores the view.
 
+## Pass 3B-A: Puzzle mode foundation
+
+- **Stash, not save.** Entering Puzzle mode captures the sandbox with the same serializer as the save slots (debris skipped, sliced halves keep their cut size), plus the frozen state, gravity, bounce, friction and Destructible. The stash lives only in memory and the save slots are never touched. Exiting rebuilds the sandbox through the normal `loadScene` path, then puts the settings and the frozen state back.
+- **Clean entry.** On entry the engine ends any gesture, stops a running tremor and restores gravity, dismisses the singularity (its drone fades out rather than cutting), and unfreezes. It then locks Earth gravity and fixed puzzle materials (bounce 0.30, friction 0.70, breakable on). Changing gravity or materials while in Puzzle mode, for example from a stale UI event, updates the stash instead of the puzzle's physics.
+- **Locks in two layers.** The UI hides the spawner, the touch tools, the Forces drawer, Freeze and Clear All, and disables the Save/Load buttons and the sliders. The engine also refuses `spawn`, `clearAll`, singularities, `triggerTremor` (including the phone-shake path), freezing and `loadScene` while a puzzle is active, so nothing slips through.
+- **The test range.** The pedestal is a fixed collider registered as an arena surface, so impacts on it ring and rumble like the floor. The blocks get infinite fracture grace until the ball is released. The ball is kinematic in its cradle and becomes dynamic on release, with a velocity proportional to the pull (16 m/s at full stretch). A pull shorter than 0.25 m cancels instead of firing.
+- **Aiming.** The aim plane is fixed in world space through the launch point and tilted so that dragging toward the bottom of the screen pulls the ball back and down, while sideways aims the shot. It does not follow the camera. The arc is a ballistic prediction drawn as instanced 3D dashes, on top of the scene, because a 1 px GL line is too faint on a phone.
+- **Bodies created asleep.** A body inserted asleep has no contacts yet. When Rapier woke the stack a step later, the blocks free-fell a few centimetres into each other, and the soft contacts took about a second to push them back out. Bodies that should start asleep (the puzzle stack, and resting bodies restored from a save or the stash) are now created awake and put to sleep right after their first step, when their contacts exist.
+- **Reset view.** Resetting the camera now drops any leftover orbit momentum, so the view no longer drifts for a few frames after a reset.
+
 Physics character per shape lives in `src/engine/constants.ts`:
 
 - **Cube:** heaviest and most damped, so it settles and stacks well.
@@ -124,6 +137,7 @@ Physics character per shape lives in `src/engine/constants.ts`:
 - **Cylinder:** tall enough to stand as a column or domino, and rolls when it tips over.
 - **Nitro:** dense and dead, with little bounce.
 - **Debris shards:** damped so they settle (and despawn) quickly.
+- **Launcher ball:** dense (4 kg at 0.42 m radius), with little bounce, and rolls to a stop.
 
 ## Performance
 
@@ -157,12 +171,14 @@ src/
     nitro.ts              canvas-drawn hazard texture + pulsing emissive core
     audio.ts              procedural Web Audio: voices, LRU polyphony, compressor, drones, stub mode
     themes.ts             the four colour themes and the spawn colour cycle
+    puzzle.ts             Puzzle mode constants, trajectory prediction, pedestal / slingshot / aim-arc visuals
     constants.ts          arena, caps, thresholds and tuning for every system
     materials.ts          shader patches: neon shapes, grid floor, fresnel glass
     haptics.ts            navigator.vibrate wrapper: ticks, rate-limited rumble, throttled blasts
     palette.ts            golden-angle neon colour assignment
-  components/             Hud, ControlDeck, SettingsDrawer (Forces / Environment / Tools), PhotoModal,
-                          TapButton, LoadingScreen, PwaPrompt
+  components/             Hud, PuzzleHud, ControlDeck (with the Sandbox / Puzzle switch),
+                          SettingsDrawer (Forces / Environment / Tools), PhotoModal, TapButton,
+                          LoadingScreen, PwaPrompt
 scripts/
   touch-test.cjs          end-to-end Android touch test (Playwright)
   generate-icons.mjs      renders public/favicon.svg into the PWA PNG icons
@@ -172,7 +188,7 @@ scripts/
 
 `npm run test:touch` drives the dev server in an emulated Pixel 7 using real touch events over the Chrome DevTools Protocol. Start `npm run dev` first. It needs Playwright with Chromium available to Node (`npm i -D playwright && npx playwright install chromium` if you don't have it).
 
-The script checks 107 behaviours.
+The script checks 148 behaviours.
 
 **Phase 1**
 
@@ -229,6 +245,14 @@ The script checks 107 behaviours.
 - **Save / load:** debris is excluded; all payload keys are present; sliced halves keep their cut dimensions; the slot list updates; loading restores identical shapes and positions, frozen with zero velocity, and stays stable after unfreezing.
 - **Photo:** a PNG with a valid signature, at full canvas resolution, with pixel variance (not blank or black); the preview offers a download and closes.
 - **HUD:** one row with three 32 px buttons, no clipping and no page overflow at 360×740 and 740×360, in the worst case (150/150 with debris and the recycle icon showing).
+
+**Pass 3B-A: Puzzle mode**
+
+- **Stash / restore:** the sandbox holds a sliced pair, a cylinder and live debris, with a black hole and a tremor active at the moment of entry. On entry: the switch stays in Puzzle mode; the tremor stops and gravity is restored; the black hole is gone and its drone faded (not cut); physics is unfrozen, Earth gravity and puzzle materials are applied; the in-memory stash skips debris and keeps both cut sizes and the user's Moon gravity, bounce and friction; the range is 3 blocks plus the ball; the save slots and stored settings are untouched. On exit: exactly one `loadScene` call restores the same shapes, cut sizes and positions; gravity, bounce and friction come back; the stash is released; the Exit tap doesn't fall through to Clear All; a sandbox frozen at entry comes back frozen.
+- **Stack settling:** the blocks start asleep and stacked on the pedestal; 3 s later they haven't moved and nothing has broken; a 14 m/s slam on the top block still doesn't fracture anything before the first shot.
+- **Locks:** the spawner, Grab/Slice, Forces, Clear All and Freeze are hidden; Save/Load are disabled and inert, and the Forces tab is gone; the sliders are disabled; the engine refuses spawn, Clear All, a singularity, Tremor (button and a 30 m/s² shake), freeze and load; setting changes go to the stash; a swipe across the stack in slice mode only orbits. Theme, Mute, Snapshot and camera orbit still work.
+- **Launcher:** touching the ball starts aiming with orbit disabled; the drag pulls it back on the aim plane and shows the arc; the hint updates; release fires it toward the stack, with the counter going 1/1 → 0/1, one launch sound and the 25 ms haptic; the shot reaches the stack; further drags are ignored. **Reset** rebuilds the stack asleep at its start positions and reloads the shot, and a tiny pull cancels without firing.
+- **Layout:** the puzzle HUD and the one-row deck fit at 360×740 and 740×360, with the full 150-body sandbox stashed, and exiting restores every stashed body.
 
 Strokes that must be fast carry explicit event timestamps. Headless SwiftShader can stall a DevTools touch call for a whole slow frame, which would otherwise make a flick look like "move, pause, lift".
 

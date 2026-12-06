@@ -1,4 +1,18 @@
-import { Bomb, Box, Circle, Cylinder, Globe, Hand, Orbit, Rotate3d, Slice, Wrench, type LucideIcon } from 'lucide-react'
+import {
+  Bomb,
+  Box,
+  Boxes,
+  Circle,
+  Cylinder,
+  Globe,
+  Hand,
+  Orbit,
+  Rotate3d,
+  Slice,
+  Target,
+  Wrench,
+  type LucideIcon,
+} from 'lucide-react'
 import { useEffect, useRef } from 'react'
 import type { InteractionMode, ShapeKind } from '../engine/constants'
 import { TapButton } from './TapButton'
@@ -12,6 +26,38 @@ interface Props {
   nextColor: string
   drawer: DrawerTab | null
   onDrawer: (tab: DrawerTab) => void
+  puzzle: boolean
+  onTogglePuzzle: () => void
+  /** Short instruction shown in place of the tools while in Puzzle mode. */
+  puzzleHint: string
+}
+
+/**
+ * Compact two-state Sandbox / Puzzle switch (48 × 60 px, the whole button toggles),
+ * pinned to the bottom-left of the deck in both modes so it never moves.
+ */
+function GameSwitch({ puzzle, onToggle }: { puzzle: boolean; onToggle: () => void }) {
+  const half = 'flex min-h-0 flex-1 flex-col items-center justify-center gap-0.5 text-[8.5px] font-bold tracking-[0.02em] uppercase transition-colors'
+  const on = 'bg-neon/18 text-neon'
+  const off = 'text-ink-dim'
+  return (
+    <TapButton
+      role="switch"
+      aria-checked={puzzle}
+      aria-label="Puzzle mode"
+      onTap={onToggle}
+      className="flex h-[60px] w-12 shrink-0 flex-col overflow-hidden rounded-2xl border border-white/10 bg-panel-2/80 active:scale-95 [@media(max-height:500px)]:h-12"
+    >
+      <span className={`${half} ${puzzle ? off : on}`}>
+        <Boxes className="size-3.5" strokeWidth={2} />
+        Sandbox
+      </span>
+      <span className={`${half} ${puzzle ? on : off}`}>
+        <Target className="size-3.5" strokeWidth={2} />
+        Puzzle
+      </span>
+    </TapButton>
+  )
 }
 
 const DRAWERS: { id: DrawerTab; label: string; aria: string; Icon: LucideIcon }[] = [
@@ -56,7 +102,17 @@ const HOLD_INTERVAL_MS = 110
  *   1. touch tool (Grab / Camera / Slice) + the Forces / Environment / Tools drawers
  *   2. quick spawner (Cube / Sphere / Cylinder / Nitro) — tap for one, hold to keep spawning
  */
-export function ControlDeck({ mode, onMode, onSpawn, nextColor, drawer, onDrawer }: Props) {
+export function ControlDeck({
+  mode,
+  onMode,
+  onSpawn,
+  nextColor,
+  drawer,
+  onDrawer,
+  puzzle,
+  onTogglePuzzle,
+  puzzleHint,
+}: Props) {
   const holdTimer = useRef<number | undefined>(undefined)
   const repeatTimer = useRef<number | undefined>(undefined)
 
@@ -76,6 +132,49 @@ export function ControlDeck({ mode, onMode, onSpawn, nextColor, drawer, onDrawer
     }, HOLD_DELAY_MS)
   }
 
+  const drawerButton = ({ id, label, aria, Icon }: (typeof DRAWERS)[number], tall = false) => {
+    const open = drawer === id
+    return (
+      <TapButton
+        key={id}
+        onTap={() => onDrawer(id)}
+        aria-expanded={open}
+        aria-controls="settings-drawer"
+        aria-label={aria}
+        className={`flex ${tall ? 'h-[60px] [@media(max-height:500px)]:h-12' : 'h-12'} w-11 shrink-0 flex-col items-center justify-center gap-0.5 rounded-2xl border transition-colors active:scale-95 ${
+          open ? 'border-neon/50 bg-neon/15 text-neon' : 'border-white/5 bg-panel-2/80 text-ink'
+        }`}
+      >
+        <Icon className="size-4" strokeWidth={1.9} />
+        <span className="max-w-full truncate text-[9px] font-bold tracking-[0.04em] uppercase">{label}</span>
+      </TapButton>
+    )
+  }
+
+  if (puzzle) {
+    // Puzzle mode: no spawning or sandbox tools; one row with the switch, a hint,
+    // and the drawers that still apply (theme, photo).
+    return (
+      <nav
+        aria-label="Puzzle controls"
+        className="pointer-events-none absolute inset-x-0 bottom-0 z-30 px-3"
+        style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 12px)' }}
+      >
+        <div className="hud-panel pointer-events-auto flex gap-1.5 rounded-[20px] p-1.5">
+          <GameSwitch puzzle onToggle={onTogglePuzzle} />
+          <div
+            className="flex min-w-0 flex-1 items-center gap-2 rounded-2xl border border-white/5 bg-panel-2/70 px-3 text-[11px] leading-snug font-semibold text-ink-dim"
+            data-testid="puzzle-hint"
+          >
+            <Target className="size-4 shrink-0 text-neon" strokeWidth={2} />
+            <span className="line-clamp-2">{puzzleHint}</span>
+          </div>
+          {DRAWERS.filter((d) => d.id !== 'forces').map((d) => drawerButton(d, true))}
+        </div>
+      </nav>
+    )
+  }
+
   return (
     <nav
       aria-label="Tools and spawner"
@@ -84,7 +183,7 @@ export function ControlDeck({ mode, onMode, onSpawn, nextColor, drawer, onDrawer
     >
       {/* Two rows on phones; one strip on short landscape screens. */}
       <div className="hud-panel pointer-events-auto flex flex-col gap-1.5 rounded-[20px] p-1.5 [@media(max-height:500px)]:flex-row">
-        {/* Row 1: touch tool + forces */}
+        {/* Row 1: touch tool + drawers */}
         <div className="flex gap-1 [@media(max-height:500px)]:flex-1">
           <div
             role="radiogroup"
@@ -109,28 +208,12 @@ export function ControlDeck({ mode, onMode, onSpawn, nextColor, drawer, onDrawer
               )
             })}
           </div>
-          {DRAWERS.map(({ id, label, aria, Icon }) => {
-            const open = drawer === id
-            return (
-              <TapButton
-                key={id}
-                onTap={() => onDrawer(id)}
-                aria-expanded={open}
-                aria-controls="settings-drawer"
-                aria-label={aria}
-                className={`flex h-12 w-11 shrink-0 flex-col items-center justify-center gap-0.5 rounded-2xl border transition-colors active:scale-95 ${
-                  open ? 'border-neon/50 bg-neon/15 text-neon' : 'border-white/5 bg-panel-2/80 text-ink'
-                }`}
-              >
-                <Icon className="size-4" strokeWidth={1.9} />
-                <span className="max-w-full truncate text-[9px] font-bold tracking-[0.04em] uppercase">{label}</span>
-              </TapButton>
-            )
-          })}
+          {DRAWERS.map((d) => drawerButton(d))}
         </div>
 
-        {/* Row 2: quick spawner */}
+        {/* Row 2: game-mode switch + quick spawner */}
         <div className="flex gap-1.5 [@media(max-height:500px)]:flex-1">
+          <GameSwitch puzzle={false} onToggle={onTogglePuzzle} />
           {SHAPES.map(({ kind, label, Icon }) => {
             const nitro = kind === 'nitro'
             const tint = nitro ? '#ff4a3a' : nextColor
@@ -162,7 +245,7 @@ export function ControlDeck({ mode, onMode, onSpawn, nextColor, drawer, onDrawer
                   strokeWidth={1.8}
                   style={{ color: tint, filter: `drop-shadow(0 0 6px ${tint})` }}
                 />
-                <span className="max-w-full truncate px-0.5 text-[10px] font-bold tracking-[0.06em] text-ink uppercase">
+                <span className="max-w-full truncate px-0.5 text-[10px] font-bold tracking-[0.04em] text-ink uppercase">
                   {label}
                 </span>
               </button>

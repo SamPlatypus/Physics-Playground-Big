@@ -26,7 +26,7 @@ const MIN_COLLISION_GAP = 0.028 // s between collision voices
 const MIN_SLICE_GAP = 0.04
 const MIN_SHATTER_GAP = 0.04 // two fractures in one physics step → one burst
 
-type VoiceKind = 'collision' | 'shatter' | 'slice' | 'explosion' | 'tremor' | 'shutter'
+type VoiceKind = 'collision' | 'shatter' | 'slice' | 'explosion' | 'tremor' | 'shutter' | 'launch'
 
 interface Voice {
   id: number
@@ -392,6 +392,41 @@ export class AudioManager {
     og.connect(v.gain)
     v.nodes.push(og)
     this.source(v, osc, t, end)
+  }
+
+  /** Slingshot release: an elastic twang sweeping up plus a low thump; `power` 0..1. */
+  launch(power: number): void {
+    const ctx = this.ctx
+    const p = Math.max(0, Math.min(1, power))
+    const v = this.voice('launch')
+    this.record({ kind: 'launch', value: p, voiced: !!v, freq: 160 + 260 * p })
+    if (!v || !ctx) return
+    const t = ctx.currentTime
+    v.gain.gain.setValueAtTime(0.35 + 0.4 * p, t)
+    v.gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.4)
+    const twang = ctx.createOscillator()
+    twang.type = 'triangle'
+    twang.frequency.setValueAtTime(160 + 260 * p, t)
+    twang.frequency.exponentialRampToValueAtTime(520 + 500 * p, t + 0.09)
+    twang.frequency.exponentialRampToValueAtTime(240, t + 0.3)
+    twang.connect(v.gain)
+    this.source(v, twang, t, t + 0.32)
+    const thump = ctx.createOscillator()
+    thump.type = 'sine'
+    thump.frequency.setValueAtTime(110, t)
+    thump.frequency.exponentialRampToValueAtTime(45, t + 0.18)
+    const tg = ctx.createGain()
+    tg.gain.setValueAtTime(0.9, t)
+    tg.gain.exponentialRampToValueAtTime(0.0008, t + 0.2)
+    thump.connect(tg)
+    tg.connect(v.gain)
+    v.nodes.push(tg)
+    this.source(v, thump, t, t + 0.22)
+  }
+
+  /** Fade out every playing voice of one kind (e.g. the tremor rumble when a quake is cut short). */
+  cancel(kind: VoiceKind): void {
+    for (const v of [...this.voices]) if (v.kind === kind) this.kill(v, 0.08)
   }
 
   /** Camera shutter click for photo mode. */

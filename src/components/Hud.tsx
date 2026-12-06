@@ -32,7 +32,7 @@ interface IconButtonProps {
  * 32 px HUD icon button. The visible chip stays compact so the HUD fits one row
  * on 360 px screens; a transparent ::before extends the touch target to 44 px.
  */
-function HudIconButton({ label, onTap, pressed, tone = 'neutral', children }: IconButtonProps) {
+export function HudIconButton({ label, onTap, pressed, tone = 'neutral', children }: IconButtonProps) {
   const tones = {
     neutral: pressed ? 'border-neon/60 bg-neon/15 text-neon' : 'border-white/10 bg-panel-2/80 text-ink',
     danger: 'border-danger/45 bg-danger/10 text-danger',

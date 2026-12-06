@@ -8,6 +8,7 @@ import {
   Download,
   Earth,
   Hammer,
+  Lock,
   Moon,
   Mountain,
   Radiation,
@@ -65,6 +66,8 @@ interface Props {
   hapticsSupported: boolean
   onHaptics: (on: boolean) => void
   onResetCamera: () => void
+  /** Puzzle mode: forces, materials and save slots are fixed by the puzzle. */
+  puzzle: boolean
 }
 
 const TABS: { id: DrawerTab; label: string }[] = [
@@ -112,11 +115,12 @@ interface SliderProps {
   minLabel: string
   maxLabel: string
   accent: string
+  disabled?: boolean
 }
 
-function NeonSlider({ id, label, value, onChange, minLabel, maxLabel, accent }: SliderProps) {
+function NeonSlider({ id, label, value, onChange, minLabel, maxLabel, accent, disabled }: SliderProps) {
   return (
-    <div>
+    <div className={disabled ? 'opacity-45' : undefined}>
       <div className="flex items-baseline justify-between">
         <label htmlFor={id} className="hud-label">
           {label}
@@ -132,6 +136,7 @@ function NeonSlider({ id, label, value, onChange, minLabel, maxLabel, accent }: 
         max={1}
         step={0.01}
         value={value}
+        disabled={disabled}
         onChange={(e) => onChange(Number(e.target.value))}
         className="neon-range"
         style={{ '--fill': `${value * 100}%`, '--accent': accent } as CSSProperties}
@@ -149,6 +154,14 @@ function formatTime(ts: number): string {
   const today = new Date()
   const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
   return d.toDateString() === today.toDateString() ? time : `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} ${time}`
+}
+
+function LockedNote({ children }: { children: ReactNode }) {
+  return (
+    <p className="mt-2 flex items-center gap-1.5 rounded-lg border border-white/6 bg-panel-2/60 px-2.5 py-1.5 text-[10px] font-semibold tracking-[0.04em] text-ink-dim" data-testid="puzzle-locked">
+      <Lock className="size-3 shrink-0 text-neon" /> {children}
+    </p>
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -289,12 +302,14 @@ function EnvironmentPanel(p: Props) {
         })}
       </div>
 
+      {p.puzzle && <LockedNote>Puzzle physics: bounce 0.30 · friction 0.70 · Earth gravity</LockedNote>}
       <div className="mt-3.5 space-y-1.5">
         <NeonSlider
           id="restitution"
           label="Restitution · bounciness"
           value={p.restitution}
           onChange={p.onRestitution}
+          disabled={p.puzzle}
           minLabel="Dead thud"
           maxLabel="Superball"
           accent="#ff5ad8"
@@ -304,6 +319,7 @@ function EnvironmentPanel(p: Props) {
           label="Friction"
           value={p.friction}
           onChange={p.onFriction}
+          disabled={p.puzzle}
           minLabel="Ice glide"
           maxLabel="High grip"
           accent="#38e1ff"
@@ -325,8 +341,9 @@ function ToolsPanel(p: Props) {
       </TapButton>
 
       <div className="mt-3.5">
-        <SectionHeader title="Saved scenes" aside="Debris isn't saved · loads frozen" />
+        <SectionHeader title="Saved scenes" aside={p.puzzle ? 'Sandbox only' : "Debris isn't saved · loads frozen"} />
       </div>
+      {p.puzzle && <LockedNote>Save and load are off in Puzzle mode. Your sandbox is kept for when you exit.</LockedNote>}
       <ul className="mt-2 space-y-1.5">
         {p.slots.map((meta, i) => {
           const slot = i + 1
@@ -340,14 +357,15 @@ function ToolsPanel(p: Props) {
               </div>
               <TapButton
                 onTap={() => p.onSave(slot)}
+                disabled={p.puzzle}
                 aria-label={`Save to slot ${slot}`}
-                className="flex h-11 min-w-[64px] items-center justify-center gap-1 rounded-lg border border-white/10 bg-panel/80 px-2 text-[11px] font-bold tracking-[0.06em] text-ink uppercase active:scale-95"
+                className="flex h-11 min-w-[64px] items-center justify-center gap-1 rounded-lg border border-white/10 bg-panel/80 px-2 text-[11px] font-bold tracking-[0.06em] text-ink uppercase active:scale-95 disabled:opacity-40"
               >
                 <Save className="size-3.5" /> Save
               </TapButton>
               <TapButton
                 onTap={() => p.onLoad(slot)}
-                disabled={!meta}
+                disabled={!meta || p.puzzle}
                 aria-label={`Load slot ${slot}`}
                 className="flex h-11 min-w-[64px] items-center justify-center gap-1 rounded-lg border border-neon/35 bg-neon/10 px-2 text-[11px] font-bold tracking-[0.06em] text-neon uppercase active:scale-95 disabled:border-white/6 disabled:bg-transparent disabled:text-ink-dim/60"
               >
@@ -428,7 +446,7 @@ export function SettingsDrawer(props: Props) {
         <div className="mx-auto mb-1.5 h-1 w-10 rounded-full bg-ink-dim/40" />
         <div className="flex items-center gap-2">
           <div role="tablist" aria-label="Drawers" className="flex flex-1 gap-1 rounded-xl border border-white/5 bg-panel-2/70 p-1">
-            {TABS.map((t) => {
+            {TABS.filter((t) => !(props.puzzle && t.id === 'forces')).map((t) => {
               const active = t.id === tab
               return (
                 <TapButton
@@ -461,7 +479,7 @@ export function SettingsDrawer(props: Props) {
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-3 pb-3.5"
         style={{ touchAction: 'pan-y' }}
       >
-        {tab === 'forces' && <ForcesPanel {...props} />}
+        {tab === 'forces' && !props.puzzle && <ForcesPanel {...props} />}
         {tab === 'environment' && <EnvironmentPanel {...props} />}
         {tab === 'tools' && <ToolsPanel {...props} />}
       </div>
