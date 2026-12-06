@@ -467,14 +467,17 @@ function check(name, ok, detail = '') {
     e.singularityFx.setPosition(e.singularity.pos)
   })
   await sleep(2000)
-  // Switch to repulsor in place: bodies are flung outward.
+  // Switch to repulsor in place: bodies are flung outward. The baseline is taken
+  // before the switch: the repulsor starts pushing the moment it's chosen, while
+  // the drawer is still closing.
+  const meanFrom = (x, c) => x.bodies.reduce((acc, b) => acc + Math.hypot(b.pos[0] - c[0], b.pos[1] - c[1], b.pos[2] - c[2]), 0) / Math.max(1, x.bodies.length)
+  const gathered = await snap()
+  const rc = gathered.singularity.pos
+  const r0 = meanFrom(gathered, rc)
   await openDrawer('forces')
   await sleep(300)
   await page.tap('button[role="radio"]:has-text("Repulsor")')
   await closeDrawer()
-  const rc = (await snap()).singularity.pos
-  const meanFrom = (x, c) => x.bodies.reduce((acc, b) => acc + Math.hypot(b.pos[0] - c[0], b.pos[1] - c[1], b.pos[2] - c[2]), 0) / Math.max(1, x.bodies.length)
-  const r0 = meanFrom(await snap(), rc)
   let repMax = 0
   for (let i = 0; i < 10; i++) {
     await sleep(250)
