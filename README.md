@@ -164,6 +164,7 @@ All physics and rendering live in `src/engine/PhysicsEngine.ts`, outside React. 
   - Every body then cools by `e^(−0.05·dt)`, and T snaps to 0 below 0.01.
   - Mass is ignored. The floor, the walls and every fixed collider are excluded, so they never add or remove heat.
 - **Real contacts only.** A pair conducts only when Rapier's narrow phase has at least one active solver contact between them, not when their bounding boxes merely overlap. Every body carries Rapier collision events, and the engine keeps a set of touching bodies per body from the start/stop events. That set was checked against the contact manifolds over thousands of steps with no mismatch, and it is far cheaper than walking manifolds every tick. A tick only builds pairs that include at least one hot body (T > 0.01), and returns at once when nothing is hot or pinned.
+- **Debris and sliced halves conduct too.** Shards and halves inherit the parent's material, temperature and melt progress. Debris keep collision start/stop events and only drop contact-force events (the anti-cascade rule), so they join the touching sets like any other body. A probe confirmed it: shards touch each other on the first step after a fracture, their touching sets match the solver contacts exactly, and a metal shard set to T = 1 heated a cube resting on it to 0.29 in four ticks.
 - **Sleeping bodies.** Rapier keeps the contact manifolds of a sleeping island, so a sleeping stack keeps conducting. Heat reads and writes temperatures without waking anything.
 - **Melting.** While an ice body is above 0.4, its melt progress grows at `(T − 0.4) × 0.5` per second of simulation time, and never goes back down. Every 20% is one step: the body shrinks to 0.85 of its size around the same centre, and its collider and mesh are rebuilt together, with the mass scaled to match. At the fifth step it dissolves. Each step plays a short hiss through the audio pool and compressor, at most one every 0.25 s.
 - **What a melt step wakes.** Replacing a collider makes Rapier wake everything touching it. The engine works out which bodies rest on the ice (directly or through a stack, following contact normals that point upward) and wakes only the ice and those bodies. Any other sleeping neighbour that Rapier woke is put back to sleep after the next step, as long as it is still at rest.
@@ -197,7 +198,7 @@ Physics cost was measured by stepping the real engine with rendering paused, on 
 | 150 bodies asleep | 0.06 / 0.2 / 0.4 ms |
 | Black hole crushing 149 bodies into its core | 1.9 / 2.7 / 3.5 ms |
 | 8-block Nitro chain through 100 breakables | 1.1 / 1.8 / 2.9 ms |
-| One heat tick: 150 bodies, all hot, about 170 touching pairs | 0.04–0.05 / 0.1 / 0.2 ms |
+| One heat tick: 150 bodies, all hot, 160–190 touching pairs | 0.04–0.07 / 0.1–0.2 / 0.3 ms |
 
 A heat tick runs once every 6 physics steps, so it adds well under 0.01 ms per step on average. Walking Rapier's contact manifolds directly cost about 0.35 ms per tick, with garbage-collection spikes from the WASM wrappers; the event-driven contact sets replaced that.
 
@@ -287,7 +288,7 @@ The script checks 231 behaviours.
 **Fracture**
 
 - a normal spawn landing survives
-- a drop from the ceiling shatters into 4–6 `isDebris` shards, which have contact-force events disabled and carry the parent's mass
+- a drop from the ceiling shatters into 4–6 `isDebris` shards, which carry the parent's mass and have contact-force events disabled but collision start/stop events on
 - the HUD shows the debris count
 - debris fade out and despawn after resting
 - Destructible Off prevents shattering
@@ -373,6 +374,7 @@ The heat checks drive the engine through the debug heater and `debugAdvance()`, 
 - **Fixed flakes:**
   - *grab works with dock open* now tries up to three of the stillest visible bodies, each from a fresh snapshot. With friction 0 and bounce 1 still applied at that point, a sliding body could move out from under the finger.
   - The cold-pile check waits up to 20 s for low-friction ice to stop rolling before it holds the pile for 2 s.
+  - The melt wake check reads the far body's state right after each step, and fails if a step woke it while it was asleep and untouched. It used to check only once at the very end, so a cylinder that toppled off the shrinking ice and rolled into the far body could fail it, even though no melt step had woken it.
 
 Strokes that must be fast carry explicit event timestamps. Headless SwiftShader can stall a DevTools touch call for a whole slow frame, which would otherwise make a flick look like "move, pause, lift".
 

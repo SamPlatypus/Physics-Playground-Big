@@ -399,7 +399,8 @@ let crashState = null
     debris.length >= 4 && debris.length <= 6 && w.s.bodies.length === debris.length,
     `lifted to y=${liftY.toFixed(2)}, ${debris.length} debris, peak impact ${Math.max(0, ...w.s.impacts.map((i) => i.energyPerKg)).toFixed(1)} J/kg`,
   )
-  check('fracture: debris have contact-force events disabled', debris.every((b) => (b.activeEvents & 2) === 0), JSON.stringify(debris.map((b) => b.activeEvents)))
+  // ActiveEvents bits: 1 = collision start / stop (heat conduction), 2 = contact forces (impacts).
+  check('fracture: debris have contact-force events disabled but keep collision start / stop (they conduct heat)', debris.every((b) => (b.activeEvents & 2) === 0 && (b.activeEvents & 1) === 1), JSON.stringify(debris.map((b) => b.activeEvents)))
   check('fracture: debris carry the parent mass', Math.abs(debris.reduce((a, b) => a + b.mass, 0) - drop.mass) < 1e-3)
   await sleep(120)
   await page.screenshot({ path: path.join(OUT, '23-shattered.png') })
@@ -1875,23 +1876,34 @@ let crashState = null
     const steps = []
     let wokeAfterFirst = null
     let settledAfterFirst = null
+    // The far body right after each step: asleep, or already awake before that step, or
+    // touched by a body (after a few steps the tall cylinder can topple and roll into it).
+    const farState = () =>
+      ev((ids) => {
+        const e = window.__playground
+        const c = e.debugContacts(ids.far)
+        return { asleep: c ? c.sleeping : 'gone', hit: c ? c.touching.length > 0 || c.pairs.some((p) => p.other !== 'static' && p.solver > 0) : false }
+      }, meltIds)
     // Steps are ≥ 0.6 s apart; each call advances one heat tick (the page's own frames may
     // add a few more), so every new log entry is picked up, with the mesh read right after.
     let seen = 0
     for (let call = 0; call < 80 && !(steps.length && steps[steps.length - 1].dissolved); call++) {
       const r = await ev((ids) => {
         const e = window.__playground
+        const farBefore = e.debugContacts(ids.far)?.sleeping ?? 'gone'
         e.debugAdvance(0.1)
-        return { log: e.debugSnapshot().heat.meltLog, render: e.debugBodyRender(ids.ice) }
+        return { farBefore, log: e.debugSnapshot().heat.meltLog, render: e.debugBodyRender(ids.ice) }
       }, meltIds)
       if (r.log.length <= seen) continue
       const added = r.log.slice(seen)
       seen = r.log.length
-      added.forEach((entry, i) => steps.push({ since: entry.time - pinnedAt, ...entry, render: i === added.length - 1 ? r.render : null }))
+      // Two frames on, so a neighbour Rapier woke has been put back to sleep.
+      await ev(() => window.__playground.debugAdvance(2 / 60))
+      const farAfter = await farState()
+      added.forEach((entry, i) => steps.push({ since: entry.time - pinnedAt, ...entry, render: i === added.length - 1 ? r.render : null, farBefore: r.farBefore, farAfter }))
       if (!wokeAfterFirst) {
         // Right after the first step, and again once the cylinder has settled onto the
         // smaller block: the side neighbour Rapier woke went straight back to sleep.
-        await ev(() => window.__playground.debugAdvance(2 / 60))
         wokeAfterFirst = await sleepState()
         await ev(() => window.__playground.debugAdvance(0.4))
         settledAfterFirst = await sleepState()
@@ -1923,15 +1935,17 @@ let crashState = null
     )
     // The first step is the controlled case. Later, the tall cylinder on an ever smaller
     // block may topple and knock things over (real physics), so only the far body is
-    // checked there.
+    // checked there, right after each step: a melt step must never wake it, but a
+    // toppled cylinder rolling into it may (that is a collision, not the melt).
+    const farOk = (s) => s.farAfter.asleep === true || s.farBefore === false || s.farAfter.hit
     check(
       'ice: a melt step wakes only the ice and what rests on it (the neighbour beside it and a far body stay asleep)',
       Object.values(before).every((v) => v === true) &&
         wokeAfterFirst?.ice === false && wokeAfterFirst.top === false && wokeAfterFirst.side === true && wokeAfterFirst.far === true &&
         settledAfterFirst?.side === true && settledAfterFirst.far === true &&
         steps[0]?.woken.join() === `${meltIds.ice},${meltIds.top}` &&
-        steps.every((s) => s.woken[0] === meltIds.ice && !s.woken.includes(meltIds.far)) && after.far === true,
-      JSON.stringify({ before, wokeAfterFirst, settledAfterFirst, after, woken: steps.map((s) => s.woken.join('+')) }),
+        steps.every((s) => s.woken[0] === meltIds.ice && !s.woken.includes(meltIds.far) && farOk(s)),
+      JSON.stringify({ before, wokeAfterFirst, settledAfterFirst, woken: steps.map((s) => s.woken.join('+')), far: steps.map((s) => `${s.farBefore}>${s.farAfter.asleep}${s.farAfter.hit ? '(hit)' : ''}`) }),
     )
     check('ice: melt steps hiss through the audio pool (rate-limited)', meltAudio1 - meltAudio0 >= 1 && meltAudio1 - meltAudio0 <= 5, `${meltAudio1 - meltAudio0} hiss(es) for 5 steps`)
     // Two blocks stepping on the same tick: one hiss.

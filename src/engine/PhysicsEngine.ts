@@ -2747,7 +2747,7 @@ export class PhysicsEngine {
 
     const toCamera = this.camera.position.clone().sub(parent.pos).normalize()
     this.impactRings.spawn(parent.pos, toCamera, color, 0.9)
-    // Crystalline burst at the moment of fracture (debris have no contact events of their own).
+    // Crystalline burst at the moment of fracture (debris report no contact forces, so no impact sounds of their own).
     this.audio?.shatter(Math.min(1, parentMass))
 
     for (const child of layout) {
