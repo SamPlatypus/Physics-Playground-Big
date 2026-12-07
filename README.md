@@ -279,11 +279,11 @@ Physics cost was measured by stepping the real engine with rendering paused, on 
 | 8-block Nitro chain through 100 breakables | 1.1 / 1.8 / 2.9 ms |
 | One heat tick: 150 bodies, all hot, 160–190 touching pairs | 0.04–0.07 / 0.1–0.2 / 0.3 ms |
 | A 40-block wood pile burning out (about 35 blocks burn, up to ~130 bodies with embers), 60 s | 0.15–0.25 / 1.3–2.3 / 2.5–4.5 ms |
-| The same pile with fire particles (the pool at its 200 cap) | 0.20–0.24 / 2.2–3.3 / 2.6–5.4 ms |
+| The same pile with fire particles (the pool at its 200 cap) | 0.20–0.28 / 1.9–3.3 / 2.6–5.4 ms |
 
 A heat tick runs once every 6 physics steps, so it adds well under 0.01 ms per step on average. Walking Rapier's contact manifolds directly cost about 0.35 ms per tick, with garbage-collection spikes from the WASM wrappers; the event-driven contact sets replaced that.
 
-Fire particles are a single draw call. With the pool full during the pile test, they add 0.2 ms or less of main-thread time per frame (0.0–0.2 ms across runs); the buffer upload is 0.1 ms or less. On the CPU rasteriser of the headless test browser, a whole frame took 25.9–26.8 ms with them against 25.1–25.7 ms without (×0.97–1.07, within run-to-run noise). That only bounds the cost: on a phone's GPU, 200 small blended quads are a tiny fraction of a frame.
+Fire particles are a single draw call. With the pool full during the pile test, the main-thread cost per frame is within ±0.2 ms of a frame without them, below the timer's noise. Writing the instance buffer takes a median under 0.01 ms; the worst single frame took 0.5 ms. Frames with and without particles were interleaved on the CPU rasteriser of the headless test browser. Paired frame for frame, the median ratio was ×0.97–1.07 across runs, on whole frames of 22–28 ms. That only bounds the cost: on a phone's GPU, 200 small blended quads are a tiny fraction of a frame.
 
 Other measures:
 
