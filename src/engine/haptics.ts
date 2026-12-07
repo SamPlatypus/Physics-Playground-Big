@@ -63,6 +63,11 @@ export const haptics = {
   fling: () => buzz(30),
   /** 25 ms — the puzzle slingshot fired (distinct from the 20 ms impact rumble). */
   launch: () => buzz(25),
+  /** 40 ms — a puzzle was solved. Collision rumbles stay quiet briefly so they don't cut it short. */
+  victory(now: number = performance.now()): boolean {
+    lastExplosionAt = Math.max(lastExplosionAt, now - EXPLOSION_QUIET_MS + 80)
+    return buzz(40)
+  },
   /** 15 ms — the laser severed an object (one per severed object). */
   slice: () => buzz(15),
   /** 20 ms — high-speed impact against the floor or a wall. Max once per 120 ms. */

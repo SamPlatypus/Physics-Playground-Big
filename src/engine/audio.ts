@@ -26,7 +26,16 @@ const MIN_COLLISION_GAP = 0.028 // s between collision voices
 const MIN_SLICE_GAP = 0.04
 const MIN_SHATTER_GAP = 0.04 // two fractures in one physics step → one burst
 
-type VoiceKind = 'collision' | 'shatter' | 'slice' | 'explosion' | 'tremor' | 'shutter' | 'launch'
+type VoiceKind =
+  | 'collision'
+  | 'shatter'
+  | 'slice'
+  | 'explosion'
+  | 'tremor'
+  | 'shutter'
+  | 'launch'
+  | 'victory'
+  | 'defeat'
 
 interface Voice {
   id: number
@@ -424,6 +433,53 @@ export class AudioManager {
     this.source(v, thump, t, t + 0.22)
   }
 
+  /** Puzzle solved: a short bright arpeggio (C6 E6 G6, then C7). */
+  victory(): void {
+    const ctx = this.ctx
+    const v = this.voice('victory')
+    this.record({ kind: 'victory', value: 1, voiced: !!v, freq: 1046.5 })
+    this.resultCues.victory++
+    if (!v || !ctx) return
+    const t = ctx.currentTime
+    v.gain.gain.setValueAtTime(0.5, t)
+    const notes = [1046.5, 1318.5, 1568, 2093]
+    notes.forEach((f, i) => {
+      const at = t + i * 0.085
+      const len = i === notes.length - 1 ? 0.55 : 0.2
+      const osc = ctx.createOscillator()
+      osc.type = 'triangle'
+      osc.frequency.setValueAtTime(f, at)
+      const g = ctx.createGain()
+      g.gain.setValueAtTime(0.0001, t)
+      g.gain.setValueAtTime(0.0001, at)
+      g.gain.exponentialRampToValueAtTime(0.55, at + 0.012)
+      g.gain.exponentialRampToValueAtTime(0.0008, at + len)
+      osc.connect(g)
+      g.connect(v.gain)
+      v.nodes.push(g)
+      this.source(v, osc, at, at + len + 0.02)
+    })
+  }
+
+  /** Puzzle failed: one soft low tone sliding down. */
+  defeat(): void {
+    const ctx = this.ctx
+    const v = this.voice('defeat')
+    this.record({ kind: 'defeat', value: 1, voiced: !!v, freq: 174.6 })
+    this.resultCues.defeat++
+    if (!v || !ctx) return
+    const t = ctx.currentTime
+    v.gain.gain.setValueAtTime(0.0001, t)
+    v.gain.gain.exponentialRampToValueAtTime(0.6, t + 0.04)
+    v.gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.75)
+    const osc = ctx.createOscillator()
+    osc.type = 'sine'
+    osc.frequency.setValueAtTime(174.6, t)
+    osc.frequency.exponentialRampToValueAtTime(87.3, t + 0.7)
+    osc.connect(v.gain)
+    this.source(v, osc, t, t + 0.78)
+  }
+
   /** Fade out every playing voice of one kind (e.g. the tremor rumble when a quake is cut short). */
   cancel(kind: VoiceKind): void {
     for (const v of [...this.voices]) if (v.kind === kind) this.kill(v, 0.08)
@@ -457,6 +513,9 @@ export class AudioManager {
   // Plumbing
   // -------------------------------------------------------------------------
 
+  /** Puzzle result cues played so far (diagnostics: the event log is short). */
+  readonly resultCues = { victory: 0, defeat: 0 }
+
   private record(e: AudioEvent): void {
     this.log.push(e)
     if (this.log.length > 80) this.log.shift()
@@ -472,8 +531,11 @@ export class AudioManager {
     if (this.frozen && kind !== 'shutter') return null
     const ctx = this.ctx!
     while (this.voices.length >= MAX_VOICES) {
-      let oldest = this.voices[0]
-      for (const v of this.voices) if (v.start < oldest.start) oldest = v
+      // Steal the oldest voice, sparing the one-off result cues while anything else can go.
+      const spare = (k: VoiceKind) => k === 'victory' || k === 'defeat'
+      const pool = this.voices.some((v) => !spare(v.kind)) ? this.voices.filter((v) => !spare(v.kind)) : this.voices
+      let oldest = pool[0]
+      for (const v of pool) if (v.start < oldest.start) oldest = v
       this.kill(oldest, 0.01)
       this.stats.voicesStolen++
     }

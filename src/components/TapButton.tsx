@@ -16,6 +16,14 @@ const DEDUPE_MS = 600
 let lastTapAt = -Infinity
 
 /**
+ * True for the browser's click that trails a TapButton tap (for other click
+ * targets a tap can mount under the finger, e.g. a sheet's backdrop).
+ */
+export function isTrailingClick(timeStamp: number): boolean {
+  return timeStamp - lastTapAt < DEDUPE_MS
+}
+
+/**
  * A button that acts on a clean pointer tap (down + up on the same pointer,
  * within a small slop) instead of waiting for the browser's synthesized click.
  * Chrome can drop that click when a tap lands right after a fast swipe on the

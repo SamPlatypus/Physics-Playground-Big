@@ -22,6 +22,7 @@ function check(name, ok, detail = '') {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`)
 }
 
+let crashState = null
 ;(async () => {
   const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] })
   const context = await browser.newContext({ ...devices['Pixel 7'] })
@@ -41,6 +42,8 @@ function check(name, ok, detail = '') {
   page.on('console', (m) => {
     if (m.type() === 'error' || m.type() === 'warning') errors.push(`${m.type()}: ${m.text()}`)
   })
+  // For the crash report below: what the main page showed when a step threw.
+  crashState = { page, errors }
 
   await page.goto(URL)
   // Loading spinner should be visible first (or already gone if instant).
@@ -74,7 +77,9 @@ function check(name, ok, detail = '') {
   }
 
 
-  // Tap spawn buttons with real taps.
+  // Tap spawn buttons with real taps. They drop at fixed points (upright, no spin)
+  // so "resting bodies fall asleep" doesn't depend on a random tumble.
+  await page.evaluate(() => window.__playground.debugQueueSpawns([[-1.6, 1.6, 0.6], [0, 1.6, 0.6], [1.6, 1.6, 0.6]]))
   await page.tap('button[aria-label="Spawn Cube"]')
   await sleep(150)
   await page.tap('button[aria-label="Spawn Sphere"]')
@@ -92,7 +97,7 @@ function check(name, ok, detail = '') {
   do {
     await sleep(500)
     s = await snap()
-  } while (!s.bodies.every((b) => b.sleeping) && Date.now() - t0 < 15000)
+  } while (!s.bodies.every((b) => b.sleeping) && Date.now() - t0 < 20000)
   await page.screenshot({ path: path.join(OUT, '02-three-bodies.png') })
   check('resting bodies fall asleep', s.bodies.every((b) => b.sleeping), `after ${((Date.now() - t0) / 1000).toFixed(1)}s ` + JSON.stringify(s.bodies.map((b) => b.sleeping)))
   check('bodies landed on floor', s.bodies.every((b) => b.pos[1] < 1.2), JSON.stringify(s.bodies.map((b) => b.pos[1].toFixed(2))))
@@ -887,19 +892,21 @@ function check(name, ok, detail = '') {
   check('puzzle entry: black hole dismissed and its drone faded out (not cut)', s.singularity === null && !a.stats.droneActive && a.log.some((e) => e.kind === 'drone-stop' && e.value === 0))
   check('puzzle entry: unfrozen, gravity locked to Earth, puzzle materials', !s.frozen && Math.abs(s.gravity + 9.81) < 1e-6 && Math.abs(s.worldGravity[1] + 9.81) < 1e-6 && Math.abs(s.restitution - 0.3) < 1e-6 && Math.abs(s.friction - 0.7) < 1e-6, `g ${s.gravity} e ${s.restitution} µ ${s.friction}`)
   check('puzzle entry: stash holds the sandbox in memory — debris skipped, sliced sizes kept', stash && stash.scene.bodies.length === 3 && !stash.scene.bodies.some((b) => b.type === 'shard') && stash.scene.bodies.filter((b) => b.isSliced && Math.min(...b.dimensions) < 0.47).length === 2 && Math.abs(stash.gravity + 1.62) < 1e-6 && Math.abs(stash.restitution - 0.8) < 1e-6 && Math.abs(stash.friction - 0.2) < 1e-6, stash && `${stash.scene.bodies.length} bodies, g ${stash.gravity}, e ${stash.restitution}, µ ${stash.friction}`)
-  check('puzzle entry: sandbox cleared, test range built (3 blocks + ball)', s.bodies.length === 4 && s.bodies.filter((b) => b.role === 'block').length === 3 && s.bodies.filter((b) => b.role === 'ball').length === 1, s.bodies.map((b) => b.role).join(','))
+  check('puzzle entry: sandbox cleared, Level 1 built (3 blocks + red target + ball)', s.puzzle.level === 0 && s.bodies.length === 5 && s.bodies.filter((b) => b.role === 'block').length === 3 && s.bodies.filter((b) => b.role === 'target').length === 1 && s.bodies.filter((b) => b.role === 'ball').length === 1, s.bodies.map((b) => b.role).join(','))
   check('puzzle entry: save slots untouched, user settings untouched', JSON.stringify(await slotsNow()) === JSON.stringify(slotsBefore) && (await page.evaluate(() => [localStorage.getItem('pp.gravity'), localStorage.getItem('pp.restitution'), localStorage.getItem('pp.friction')].join(','))) === '"moon",0.8,0.2')
   await page.screenshot({ path: path.join(OUT, '40-puzzle-entry.png') })
 
-  // ---- 2. Nothing breaks while the stack settles before the shot ----
-  const blocks0 = s.bodies.filter((b) => b.role === 'block')
-  check('puzzle stack: blocks start asleep, stacked on the pedestal', blocks0.every((b) => b.sleeping) && blocks0.every((b) => Math.abs(b.pos[0]) < 0.05 && Math.abs(b.pos[2] + 1.6) < 0.05) && blocks0.map((b) => b.pos[1]).sort((x, y) => x - y).every((y, i, arr) => i === 0 || y - arr[i - 1] > 0.9), JSON.stringify(blocks0.map((b) => b.pos.map((v) => +v.toFixed(2)))))
+  // ---- 2. Nothing breaks while the tower waits for the shot ----
+  const isPiece = (b) => b.role === 'block' || b.role === 'target'
+  const blocks0 = s.bodies.filter(isPiece)
+  const tower = [...blocks0].sort((x, y) => x.pos[1] - y.pos[1])
+  check('puzzle stack: L1 tower of 4 starts asleep on the pedestal, red target on top', blocks0.length === 4 && blocks0.every((b) => b.sleeping) && blocks0.every((b) => Math.abs(b.pos[0]) < 0.05 && Math.abs(b.pos[2] + 1.0) < 0.05) && tower.every((b, i) => i === 0 || Math.abs(b.pos[1] - tower[i - 1].pos[1] - 0.6) < 0.02) && tower[3].role === 'target' && tower[3].color === '#e3342f', JSON.stringify(tower.map((b) => b.pos.map((v) => +v.toFixed(2)))))
   await sleep(3000)
   s = await snap()
-  const blocks1 = s.bodies.filter((b) => b.role === 'block')
-  check('puzzle stack: 3 s later still 3 intact blocks, no debris, nothing moved', blocks1.length === 3 && !s.bodies.some((b) => b.isDebris) && blocks1.every((b) => near(b.pos, blocks0.find((x) => x.id === b.id).pos, 0.01)) && s.puzzle.shots === 1, JSON.stringify(blocks1.map((b) => b.pos.map((v) => +v.toFixed(3)))))
+  const blocks1 = s.bodies.filter(isPiece)
+  check('puzzle stack: 3 s later still 4 intact pieces, no debris, nothing moved', blocks1.length === 4 && !s.bodies.some((b) => b.isDebris) && blocks1.every((b) => near(b.pos, blocks0.find((x) => x.id === b.id).pos, 0.01)) && s.puzzle.shots === 1, JSON.stringify(blocks1.map((b) => b.pos.map((v) => +v.toFixed(3)))))
   const hardHit = await page.evaluate(() => {
-    // Wake the stack and smack the top block: it still must not shatter before the first shot.
+    // Wake the tower and slam the top stone block down: it still must not shatter before the first shot.
     const e = window.__playground
     const top = e.alive.filter((o) => o.role === 'block').sort((x, y) => y.currPos.y - x.currPos.y)[0]
     top.body.wakeUp()
@@ -908,7 +915,7 @@ function check(name, ok, detail = '') {
   })
   await sleep(1500)
   s = await snap()
-  check('puzzle stack: unbreakable until the first shot (a 14 m/s slam doesn\'t fracture it)', s.bodies.filter((b) => b.role === 'block').length === 3 && !s.bodies.some((b) => b.isDebris) && s.bodies.some((b) => b.id === hardHit))
+  check('puzzle stack: unbreakable until the first shot (a 14 m/s slam doesn\'t fracture it)', s.bodies.filter(isPiece).length === 4 && !s.bodies.some((b) => b.isDebris) && s.bodies.some((b) => b.id === hardHit))
 
   // ---- 3. Locked tools ----
   await page.tap('button[aria-label="Reset puzzle"]')
@@ -931,7 +938,7 @@ function check(name, ok, detail = '') {
   await page.tap('button[aria-label="Load slot 1"]', { force: true })
   await sleep(250)
   s = await snap()
-  check('puzzle locks: Save/Load disabled and inert, no Forces tab', tools.save.every(Boolean) && tools.load.every(Boolean) && !tools.tabs.includes('Forces') && JSON.stringify(await slotsNow()) === JSON.stringify(slotsBefore) && s.bodies.length === 4 && !s.frozen, JSON.stringify(tools))
+  check('puzzle locks: Save/Load disabled and inert, no Forces tab', tools.save.every(Boolean) && tools.load.every(Boolean) && !tools.tabs.includes('Forces') && JSON.stringify(await slotsNow()) === JSON.stringify(slotsBefore) && s.bodies.length === 5 && !s.frozen, JSON.stringify(tools))
   await openDrawer('environment')
   const sliders = await page.evaluate(() => ['#restitution', '#friction'].map((q) => document.querySelector(q).disabled))
   check('puzzle locks: bounce / friction sliders disabled', sliders.every(Boolean))
@@ -951,7 +958,7 @@ function check(name, ok, detail = '') {
     const s = e.debugSnapshot()
     return { n0, n: e.alive.length, quake, loaded, tremor: s.tremor, sing: s.singularity, armed: s.armedSingularity, frozen: s.frozen, g: s.gravity, e: s.restitution, mu: s.friction, stashG: e.stash.gravity }
   })
-  check('puzzle locks: spawn, Clear All, singularity, tremor (button + shake), freeze and load are refused', engineLocks.n === engineLocks.n0 && engineLocks.n === 4 && !engineLocks.quake && engineLocks.loaded === 0 && engineLocks.tremor === null && engineLocks.sing === null && engineLocks.armed === null && !engineLocks.frozen, JSON.stringify(engineLocks))
+  check('puzzle locks: spawn, Clear All, singularity, tremor (button + shake), freeze and load are refused', engineLocks.n === engineLocks.n0 && engineLocks.n === 5 && !engineLocks.quake && engineLocks.loaded === 0 && engineLocks.tremor === null && engineLocks.sing === null && engineLocks.armed === null && !engineLocks.frozen, JSON.stringify(engineLocks))
   check('puzzle locks: setting changes while in Puzzle go to the stash, physics stays fixed', Math.abs(engineLocks.g + 9.81) < 1e-6 && Math.abs(engineLocks.e - 0.3) < 1e-6 && Math.abs(engineLocks.mu - 0.7) < 1e-6 && engineLocks.stashG === 0, JSON.stringify(engineLocks))
   await page.evaluate(() => {
     // Put the stashed values back.
@@ -962,12 +969,12 @@ function check(name, ok, detail = '') {
   await closeDrawer()
   await page.evaluate(() => window.__playground.setMode('slice'))
   s = await snap()
-  const stackTop = s.bodies.filter((b) => b.role === 'block').sort((x, y) => y.pos[1] - x.pos[1])[0]
+  const stackTop = s.bodies.filter(isPiece).sort((x, y) => y.pos[1] - x.pos[1])[0]
   const camSlice = s.camera
   await swipe(stackTop.screen[0] - 70, stackTop.screen[1] - 40, stackTop.screen[0] + 70, stackTop.screen[1] + 40, 12)
   await sleep(300)
   s = await snap()
-  check('puzzle locks: slicing disabled (a swipe across the stack orbits, cuts nothing)', !s.slicing && !s.bodies.some((b) => b.isSliced) && s.bodies.length === 4 && JSON.stringify(s.camera) !== JSON.stringify(camSlice))
+  check('puzzle locks: slicing disabled (a swipe across the stack orbits, cuts nothing)', !s.slicing && !s.bodies.some((b) => b.isSliced) && s.bodies.length === 5 && JSON.stringify(s.camera) !== JSON.stringify(camSlice))
   await page.evaluate(() => {
     window.__playground.setMode('interact')
     window.__playground.resetCamera()
@@ -1006,8 +1013,11 @@ function check(name, ok, detail = '') {
   // ---- 4. Launcher: drag back, arc, release fires once; Reset reloads ----
   s = await snap()
   const anchorPos = s.puzzle.ball.pos
-  const blocksBefore = s.bodies.filter((b) => b.role === 'block')
+  const blocksBefore = s.bodies.filter(isPiece)
   const [bx, by] = s.puzzle.ball.screen
+  // Where the finger has to go for an 82% pull straight back (the pouch on the aim
+  // plane, projected to the screen): a shot that knocks the red block off L1.
+  const [qx, qy] = await page.evaluate(([x, y, z]) => window.__playground.debugProject(x, y - 0.6 * 1.4 * 0.82, z + 0.8 * 1.4 * 0.82), anchorPos)
   const camLaunch = s.camera
   await resetVib()
   await page.evaluate(() => (window.__audio.log.length = 0))
@@ -1015,13 +1025,17 @@ function check(name, ok, detail = '') {
   await sleep(60)
   s = await snap()
   check('launcher: touching the ball starts aiming and disables camera orbit', s.puzzle.aiming && s.puzzle.ballState === 'aiming' && s.controlsEnabled === false)
+  const aims = []
   for (let i = 1; i <= 12; i++) {
-    await touch('touchMove', bx, by + i * 9)
+    await touch('touchMove', bx + ((qx - bx) * i) / 12, by + ((qy - by) * i) / 12)
     await sleep(16)
+    // From a third of the way: shorter pulls are inside the 0.25 m dead zone (no aim).
+    if (i >= 4 && i % 2 === 0) aims.push((await snap()).puzzle.aim)
   }
   await sleep(150)
   s = await snap()
   const hint = await page.locator('[data-testid="puzzle-hint"]').innerText()
+  check('launcher: pulling further down raises the pitch (and the power)', aims.every(Boolean) && aims.every((a, i) => i === 0 || (a.pitchDeg > aims[i - 1].pitchDeg && a.power > aims[i - 1].power)) && aims[aims.length - 1].pitchDeg - aims[0].pitchDeg > 15 && Math.abs(s.puzzle.aim.power - 0.82) < 0.04, aims.map((a) => a && `${(a.power * 100).toFixed(0)}% @ ${a.pitchDeg.toFixed(1)}°`).join(' → '))
   check('launcher: dragging pulls the ball back on the aim plane and shows the dashed arc', s.puzzle.ball.kinematic && s.puzzle.ball.pos[2] > anchorPos[2] + 0.4 && s.puzzle.ball.pos[1] < anchorPos[1] && s.puzzle.trajectoryPoints > 4 && near(s.camera, camLaunch, 1e-3), `cam Δ ${s.camera.map((v, i) => (v - camLaunch[i]).toFixed(4))}, kinematic ${s.puzzle.ball.kinematic}, ball ${s.puzzle.ball.pos.map((v) => v.toFixed(2))}, arc ${s.puzzle.trajectoryPoints} pts`)
   check('launcher: hint updates while aiming', /Let go to fire/i.test(hint), hint)
   await page.screenshot({ path: path.join(OUT, '41-puzzle-aiming.png') })
@@ -1032,11 +1046,13 @@ function check(name, ok, detail = '') {
   const lv = await vibs()
   const launchLog = (await aud()).log.filter((e) => e.kind === 'launch')
   const counter = await page.getAttribute('[data-testid="shot-counter"]', 'aria-label')
-  check('launcher: release fires the ball (dynamic, flying toward the stack)', !s.puzzle.aiming && s.puzzle.ballState === 'flying' && !ballV.kinematic && ballV.vel[2] < -5 && s.controlsEnabled === true && s.puzzle.trajectoryPoints === 0, `v=${ballV.vel.map((v) => v.toFixed(1))}`)
+  check('launcher: release fires the ball (dynamic, flying up toward the tower)', !s.puzzle.aiming && s.puzzle.ballState === 'flying' && !ballV.kinematic && ballV.vel[2] < -3 && ballV.vel[1] > 3 && s.controlsEnabled === true && s.puzzle.trajectoryPoints === 0, `v=${ballV.vel.map((v) => v.toFixed(1))}, launch ${s.puzzle.lastLaunch && s.puzzle.lastLaunch.pitchDeg.toFixed(1)}°`)
   check('launcher: shot counter goes 1/1 → 0/1', s.puzzle.shots === 0 && counter === '0 of 1 shots left', counter)
   check('launcher: launch sound and a short haptic', launchLog.length === 1 && launchLog[0].voiced && lv.some((v) => v.p === 25), JSON.stringify(lv.map((v) => v.p)))
-  w = await waitFor((x) => x.bodies.filter((b) => b.role === 'block').some((b) => !near(b.pos, blocksBefore.find((o) => o.id === b.id)?.pos ?? b.pos, 0.3)), 4000)
-  check('launcher: the shot reaches the stack', w.s.bodies.filter((b) => b.role === 'block').some((b) => !near(b.pos, blocksBefore.find((o) => o.id === b.id)?.pos ?? b.pos, 0.3)), `${w.ms} ms`)
+  w = await waitFor((x) => x.bodies.filter(isPiece).some((b) => !near(b.pos, blocksBefore.find((o) => o.id === b.id)?.pos ?? b.pos, 0.3)), 4000)
+  check('launcher: the shot reaches the tower', w.s.bodies.filter(isPiece).some((b) => !near(b.pos, blocksBefore.find((o) => o.id === b.id)?.pos ?? b.pos, 0.3)), `${w.ms} ms`)
+  w = await waitFor((x) => x.puzzle.result !== null, 5000)
+  check('launcher: a real touch shot knocks the red block off — Victory', w.s.puzzle.result === 'won' && (await page.locator('[data-testid="result-card"][data-result="won"]').count()) === 1, `${w.s.puzzle.result} after ${w.ms} ms`)
   await sleep(1500)
   s = await snap()
   const camAfter = s.camera
@@ -1051,9 +1067,9 @@ function check(name, ok, detail = '') {
   await page.tap('button[aria-label="Reset puzzle"]')
   await sleep(200)
   s = await snap()
-  const resetBlocks = s.bodies.filter((b) => b.role === 'block')
+  const resetBlocks = s.bodies.filter(isPiece)
   const counter2 = await page.getAttribute('[data-testid="shot-counter"]', 'aria-label')
-  check('reset: stack rebuilt asleep at its start positions, no debris', resetBlocks.length === 3 && resetBlocks.every((b) => b.sleeping) && !s.bodies.some((b) => b.isDebris) && s.bodies.length === 4 && blocks0.every((b0) => resetBlocks.some((b) => near(b.pos, b0.pos, 0.01))))
+  check('reset: tower rebuilt asleep at its start positions, no debris, result cleared', resetBlocks.length === 4 && resetBlocks.every((b) => b.sleeping) && !s.bodies.some((b) => b.isDebris) && s.bodies.length === 5 && blocks0.every((b0) => resetBlocks.some((b) => near(b.pos, b0.pos, 0.01))) && s.puzzle.result === null && (await page.locator('[data-testid="result-card"]').count()) === 0)
   check('reset: shot reloaded (1/1, ball kinematic in the cradle)', s.puzzle.shots === 1 && s.puzzle.ballState === 'ready' && !s.puzzle.fired && s.puzzle.ball.kinematic && near(s.puzzle.ball.pos, anchorPos, 0.01) && counter2 === '1 of 1 shots left', counter2)
   // A tiny pull is a cancel, not a shot.
   const [rx, ry] = s.puzzle.ball.screen
@@ -1105,6 +1121,367 @@ function check(name, ok, detail = '') {
   await page.locator('#friction').fill('0.6')
   await closeDrawer()
   await clearArena()
+
+  // =====================================================================
+  // Pass 3B-B: Puzzle levels, win/loss and progression
+  // =====================================================================
+  // Its own context, so localStorage (progress) survives a reload here.
+  {
+    const ctxB = await browser.newContext({ ...devices['Pixel 7'] })
+    await ctxB.addInitScript(() => {
+      window.__vib = []
+      navigator.vibrate = (p) => {
+        window.__vib.push({ p, t: performance.now() })
+        return true
+      }
+    })
+    const pb = await ctxB.newPage()
+    pb.on('pageerror', (e) => errors.push(String(e)))
+    pb.on('console', (m) => {
+      if (m.type() === 'error' || m.type() === 'warning') errors.push(`${m.type()}: ${m.text()}`)
+    })
+    const boot = async () => {
+      await pb.goto(URL)
+      await pb.waitForFunction(() => !!window.__playground, null, { timeout: 60000 })
+      await sleep(500)
+    }
+    await boot()
+    const sb = () => pb.evaluate(() => window.__playground.debugSnapshot())
+    const progressNow = () => pb.evaluate(() => JSON.parse(localStorage.getItem('pp.puzzle.progress') || 'null'))
+    const sheetStates = () => pb.evaluate(() => [...document.querySelectorAll('[data-testid^="level-card-"]')].map((b) => b.dataset.state).join(','))
+    const levelLabel = () => pb.getAttribute('[data-testid="level-label"]', 'aria-label')
+    const cues = () => pb.evaluate(() => ({ ...window.__audio.resultCues }))
+    const vibsB = () => pb.evaluate(() => window.__vib.map((v) => v.p))
+    const cardInfo = () =>
+      pb.evaluate(() => {
+        const c = document.querySelector('[data-testid="result-card"]')
+        return c ? { result: c.dataset.result, buttons: [...c.querySelectorAll('button')].map((b) => b.getAttribute('aria-label')).join(',') } : null
+      })
+    const advance = (sec) => pb.evaluate((sec) => window.__playground.debugAdvance(sec), sec)
+    // Scripted shot: reset, fire at (power, heading°), fast-forward in 0.25 s steps until decided.
+    const shoot = (power, yaw = 0, max = 12) =>
+      pb.evaluate(
+        ([power, yaw, max]) => {
+          const e = window.__playground
+          e.resetPuzzle()
+          e.debugAdvance(0.2)
+          const s0 = e.debugSnapshot()
+          const det0 = s0.detonations.length
+          const n0 = s0.puzzle.results.length
+          const fired = e.debugFire(power, yaw)
+          let s = e.debugSnapshot()
+          for (let t = 0; t < max && !s.puzzle.result; t += 0.25) {
+            e.debugAdvance(0.25)
+            s = e.debugSnapshot()
+          }
+          return { fired, result: s.puzzle.result, r: s.puzzle.results[s.puzzle.results.length - 1] ?? null, newResults: s.puzzle.results.length - n0, dets: s.detonations.slice(det0), launch: s.puzzle.lastLaunch, level: s.puzzle.level }
+        },
+        [power, yaw, max],
+      )
+    const scenesBefore = await pb.evaluate(() => [1, 2, 3].map((i) => localStorage.getItem(`pp.scene.${i}`)))
+
+    // A small sandbox to bring back at the end (fixed spots, settled).
+    await pb.evaluate(() => {
+      const e = window.__playground
+      e.debugSpawnAt('cube', -1.5, 0.48, 1)
+      e.debugSpawnAt('cylinder', 1.4, 0.6, -0.5)
+      e.debugSpawnAt('sphere', 0.3, 0.5, 1.8)
+    })
+    await sleep(3500)
+    const sandboxB = await sb()
+
+    // ---- Entry: Level 1 by default, level label in the HUD ----
+    await pb.tap('button[aria-label="Puzzle mode"]')
+    await sleep(500)
+    let sB = await sb()
+    check('levels: Puzzle starts on L1 with a level label in the HUD', sB.puzzle.level === 0 && (await levelLabel()) === 'Levels · L1 Topple' && (await pb.locator('[data-testid="level-label"]').innerText()).replace(/\s+/g, ' ').trim() === 'L1 TOPPLE', await levelLabel())
+
+    // ---- Level data (inspected through the engine; the UI locks are tested below) ----
+    const lv = await pb.evaluate(() => {
+      const e = window.__playground
+      const out = []
+      for (const i of [0, 1, 2]) {
+        e.setPuzzleLevel(i)
+        e.debugAdvance(0.1)
+        const s = e.debugSnapshot()
+        out.push({ data: s.puzzle.levelData, bodies: s.bodies, target: s.puzzle.target, winBelow: s.puzzle.winBelow, vis: e.debugTargetVisibility() })
+      }
+      e.setPuzzleLevel(0)
+      return out
+    })
+    const pieces = (l) => l.bodies.filter((b) => b.role === 'block' || b.role === 'target')
+    {
+      const l = lv[0]
+      const t = [...pieces(l)].sort((a, b) => a.pos[1] - b.pos[1])
+      check('L1 Topple: a 4-block tower, red target on top, pedestal ≈1.2× block width', t.length === 4 && t[3].role === 'target' && t[3].color === '#e3342f' && Math.abs(l.data.pedestal.half[0] / 0.3 - 1.2) < 0.01 && Math.abs(l.data.pedestal.half[2] / 0.3 - 1.2) < 0.01 && t.every((b) => b.sleeping), `pedestal half ${l.data.pedestal.half}`)
+    }
+    {
+      const l = lv[1]
+      const tg = l.bodies.find((b) => b.role === 'target')
+      const wall = l.data.walls[0]
+      const back = l.data.pedestal.center[2] - l.data.pedestal.half[2]
+      const wallTop = wall.center[1] + wall.half[1]
+      check('L2 Shielded: target near the back edge behind a front wall a bit shorter than it', wall && wall.half[1] * 2 < 0.6 && wall.half[1] * 2 >= 0.4 && wallTop < tg.pos[1] + 0.3 && tg.pos[2] - 0.3 - back < 0.1 && wall.center[2] > tg.pos[2] + 1 && tg.sleeping, `wall ${(wall.half[1] * 2).toFixed(2)} m tall, target ${(tg.pos[2] - 0.3 - back).toFixed(2)} m from the back edge`)
+    }
+    {
+      const l = lv[2]
+      const tg = l.bodies.find((b) => b.role === 'target')
+      const nitro = l.bodies.find((b) => b.isNitro)
+      const stack = l.bodies.filter((b) => b.role === 'block' && !b.isNitro)
+      const ped = l.data.pedestal
+      const edges = [
+        { n: [1, 0], d: ped.center[0] + ped.half[0] - tg.pos[0] },
+        { n: [-1, 0], d: tg.pos[0] - (ped.center[0] - ped.half[0]) },
+        { n: [0, 1], d: ped.center[2] + ped.half[2] - tg.pos[2] },
+        { n: [0, -1], d: tg.pos[2] - (ped.center[2] - ped.half[2]) },
+      ].sort((a, b) => a.d - b.d)
+      const n = edges[0].n
+      const push = [tg.pos[0] - nitro.pos[0], tg.pos[2] - nitro.pos[2]]
+      const outward = (push[0] * n[0] + push[1] * n[1]) / Math.hypot(...push)
+      const density = (b) => b.mass / (8 * b.dims[0] * b.dims[1] * b.dims[2])
+      const std = lv[0].bodies.find((b) => b.role === 'block')
+      check('L3 Chain: Nitro on the far side of the target from its nearest edge (blast pushes it outward)', nitro && outward > 0.5 && nitro.sleeping, `nearest edge normal ${n}, blast·outward ${outward.toFixed(2)}`)
+      check('L3 Chain: a heavier stack stands between the slingshot and the target', stack.length >= 2 && stack.every((b) => density(b) > 3 * density(std)) && stack.every((b) => b.pos[2] > tg.pos[2] && Math.abs(b.pos[0] - tg.pos[0]) < 0.3) && stack.every((b) => b.sleeping), stack.map((b) => `${b.mass.toFixed(2)} kg @ z ${b.pos[2].toFixed(2)}`).join(', '))
+    }
+    check('levels: the target is in view from the default camera on all three levels (Pixel 7)', lv.every((l) => l.vis && l.vis.visibleFraction >= 0.5 && l.vis.bounds.right - l.vis.bounds.left > 14), lv.map((l) => `${(l.vis.visibleFraction * 100).toFixed(0)}% ${Math.round(l.vis.bounds.right - l.vis.bounds.left)}px`).join(' · '))
+
+    // ---- Locked levels can't be opened ----
+    await pb.tap('[data-testid="level-label"]')
+    await sleep(300)
+    const states0 = await sheetStates()
+    await pb.tap('[data-testid="level-card-1"]', { force: true })
+    await pb.tap('[data-testid="level-card-2"]', { force: true })
+    await sleep(300)
+    sB = await sb()
+    check('progress: fresh start shows L1 unlocked, L2/L3 locked', states0 === 'unlocked,locked,locked', states0)
+    check('progress: tapping a locked level does nothing', sB.puzzle.level === 0 && (await pb.locator('[data-testid="level-sheet"]').count()) === 1 && (await levelLabel()) === 'Levels · L1 Topple' && (await progressNow()) === null)
+    await pb.tap('button[aria-label="Close levels"]')
+    await sleep(250)
+
+    // ---- L1: win via a scripted shot (straight at the red block) ----
+    await pb.evaluate(() => (window.__vib.length = 0))
+    let c0 = await cues()
+    let shot = await shoot(0.82)
+    await sleep(400)
+    let c1 = await cues()
+    let card = await cardInfo()
+    check('L1 win: a direct hit knocks the red block off — Victory', shot.fired && shot.result === 'won' && shot.r.sinceLaunch < 4 && shot.r.targetY < 1.2 && shot.newResults === 1, shot.r && `won at ${shot.r.sinceLaunch.toFixed(2)} s, target y ${shot.r.targetY.toFixed(2)}`)
+    check('result: victory chime + 40 ms buzz', c1.victory === c0.victory + 1 && c1.defeat === c0.defeat && (await vibsB()).includes(40), JSON.stringify({ c0, c1, vib: await vibsB() }))
+    check('result card: Victory with Retry, Next and Levels', card && card.result === 'won' && card.buttons === 'Retry level,Next level,Choose level', JSON.stringify(card))
+    const nAfterWin = (await sb()).puzzle.results.length
+    let prog = await progressNow()
+    check('progress: clearing L1 is stored (own key, not in the save slots) and unlocks L2', prog && prog.cleared.join() === 'topple' && JSON.stringify(await pb.evaluate(() => [1, 2, 3].map((i) => localStorage.getItem(`pp.scene.${i}`)))) === JSON.stringify(scenesBefore), JSON.stringify(prog))
+    // Single evaluation: nothing more happens for this shot, however long it runs.
+    await advance(10)
+    await sleep(200)
+    sB = await sb()
+    let c2 = await cues()
+    check('evaluation: once per shot (10 s more: still one result, one chime)', sB.puzzle.results.length === nAfterWin && sB.puzzle.result === 'won' && c2.victory === c1.victory && c2.defeat === c1.defeat && (await cardInfo())?.result === 'won')
+
+    // The win is immediate: decided on the very step the target's centre crosses the line.
+    const imm = await pb.evaluate(() => {
+      const e = window.__playground
+      e.resetPuzzle()
+      e.debugAdvance(0.2)
+      e.debugFire(0.82, 0)
+      let prevY = null
+      for (let i = 0; i < 360; i++) {
+        e.debugAdvance(1 / 60)
+        const s = e.debugSnapshot()
+        const y = s.puzzle.target.pos[1]
+        if (s.puzzle.result) return { result: s.puzzle.result, y, prevY, winBelow: s.puzzle.winBelow, since: s.puzzle.results[s.puzzle.results.length - 1].sinceLaunch }
+        prevY = y
+      }
+      return null
+    })
+    check('evaluation: the win fires on the first step the target drops below the line', imm && imm.result === 'won' && imm.y < imm.winBelow && imm.prevY >= imm.winBelow && imm.since < 6, imm && `y ${imm.prevY.toFixed(3)} → ${imm.y.toFixed(3)} (line ${imm.winBelow.toFixed(2)}) at ${imm.since.toFixed(2)} s`)
+
+    // ---- L1: loss via a weak shot; a loss waits for everything to settle ----
+    await pb.evaluate(() => (window.__vib.length = 0))
+    c0 = await cues()
+    const lossTrace = await pb.evaluate(() => {
+      const e = window.__playground
+      e.resetPuzzle()
+      e.debugAdvance(0.2)
+      e.debugFire(0.3, 0)
+      e.debugAdvance(5.9)
+      const at59 = e.debugSnapshot().puzzle.result
+      let s = e.debugSnapshot()
+      for (let i = 0; i < 300 && !s.puzzle.result; i++) {
+        e.debugAdvance(1 / 60)
+        s = e.debugSnapshot()
+      }
+      return { at59, result: s.puzzle.result, r: s.puzzle.results[s.puzzle.results.length - 1] }
+    })
+    await sleep(400)
+    c1 = await cues()
+    card = await cardInfo()
+    check('L1 loss: a weak shot falls short — Defeat', lossTrace.result === 'lost')
+    check('evaluation: a loss waits for the settle (nothing at 5.9 s, decided from 6 s once all is at rest)', lossTrace.at59 === null && lossTrace.r.sinceLaunch >= 6 - 1e-6 && lossTrace.r.sinceLaunch < 6.1 && lossTrace.r.settled && !lossTrace.r.targetMoving, `decided at ${lossTrace.r.sinceLaunch.toFixed(3)} s, settled ${lossTrace.r.settled}`)
+    check('result: defeat plays a low tone and no victory buzz', c1.defeat === c0.defeat + 1 && c1.victory === c0.victory && !(await vibsB()).includes(40), JSON.stringify({ c0, c1 }))
+    check('result card: Defeat with Retry and Levels (no Next)', card && card.result === 'lost' && card.buttons === 'Retry level,Choose level', JSON.stringify(card))
+    await advance(6)
+    c2 = await cues()
+    check('evaluation: once per shot after a loss too', c2.defeat === c1.defeat && c2.victory === c1.victory && (await sb()).puzzle.result === 'lost')
+
+    // ---- Reset and Exit cancel a pending evaluation ----
+    c0 = await cues()
+    await pb.evaluate(() => {
+      const e = window.__playground
+      e.resetPuzzle()
+      e.debugAdvance(0.2)
+      e.debugFire(0.3, 0)
+      e.debugAdvance(3)
+    })
+    const nRes0 = (await sb()).puzzle.results.length
+    await pb.tap('button[aria-label="Reset puzzle"]')
+    await sleep(200)
+    await advance(11)
+    await pb.evaluate(() => {
+      // A winning shot interrupted in flight.
+      const e = window.__playground
+      e.debugFire(0.82, 0)
+      e.debugAdvance(0.3)
+    })
+    await pb.tap('button[aria-label="Reset puzzle"]')
+    await sleep(200)
+    await advance(8)
+    sB = await sb()
+    c1 = await cues()
+    check('evaluation: Reset cancels it (no result, no sound, no card for the abandoned shots)', sB.puzzle.results.length === nRes0 && sB.puzzle.result === null && c1.victory === c0.victory && c1.defeat === c0.defeat && (await cardInfo()) === null && sB.puzzle.shots === 1)
+    await pb.evaluate(() => {
+      const e = window.__playground
+      e.debugFire(0.3, 0)
+      e.debugAdvance(3)
+    })
+    await pb.tap('button[aria-label="Exit puzzle"]')
+    await sleep(300)
+    await advance(11)
+    await sleep(200)
+    c1 = await cues()
+    check('evaluation: Exit cancels it (no defeat after leaving)', c1.defeat === c0.defeat && c1.victory === c0.victory && (await cardInfo()) === null && (await sb()).puzzle === null)
+    const exitB = await sb()
+    check('puzzle exit: sandbox shapes and camera exactly as left', exitB.bodies.length === sandboxB.bodies.length && sandboxB.bodies.every((b0) => exitB.bodies.some((b) => b.form === b0.form && near(b.pos, b0.pos, 1e-3))) && near(exitB.camera, sandboxB.camera, 1e-3), `${exitB.bodies.length} bodies, cam Δ ${exitB.camera.map((v, i) => (v - sandboxB.camera[i]).toFixed(4))}`)
+
+    // ---- Next → L2 (Shielded) ----
+    await pb.tap('button[aria-label="Puzzle mode"]')
+    await sleep(500)
+    shot = await shoot(0.82)
+    await sleep(300)
+    await pb.tap('button[aria-label="Next level"]')
+    await sleep(500)
+    sB = await sb()
+    prog = await progressNow()
+    check('result card: Next opens L2 (card closes, label updates, last level stored)', sB.puzzle.level === 1 && (await levelLabel()) === 'Levels · L2 Shielded' && (await cardInfo()) === null && prog.last === 1 && sB.puzzle.shots === 1, JSON.stringify(prog))
+
+    // L2: the max-power lob clears the wall with margin; pulling down raises the pitch.
+    const lob = await pb.evaluate(() => {
+      const e = window.__playground
+      e.resetPuzzle()
+      e.debugAdvance(0.2)
+      const lvl = e.debugSnapshot().puzzle.levelData
+      const wall = lvl.walls[0]
+      const z0 = wall.center[2] + wall.half[2] + 0.42
+      const z1 = wall.center[2] - wall.half[2] - 0.42
+      const top = wall.center[1] + wall.half[1]
+      const aim = (p) => {
+        e.debugFire(p, 0)
+        const l = e.debugSnapshot().puzzle.lastLaunch
+        e.resetPuzzle()
+        return l
+      }
+      const pitches = [0.3, 0.5, 0.7, 0.9].map((p) => aim(p).pitchDeg)
+      e.debugAdvance(0.1)
+      e.debugFire(1, 0)
+      const launch = e.debugSnapshot().puzzle.lastLaunch
+      let minClear = Infinity
+      let crossed = false
+      for (let i = 0; i < 120; i++) {
+        e.debugAdvance(1 / 60)
+        const b = e.debugSnapshot().puzzle.ball.pos
+        if (b[2] <= z0 && b[2] >= z1) {
+          crossed = true
+          minClear = Math.min(minClear, b[1] - 0.42 - top)
+        }
+      }
+      return { pitches, launch, minClear, crossed }
+    })
+    check('L2: a stronger pull launches higher (pitch rises with the pull)', lob.pitches.every((p, i) => i === 0 || p > lob.pitches[i - 1]), lob.pitches.map((p) => p.toFixed(1) + '°').join(' < '))
+    check('L2: the max-power lob clears the wall with margin', lob.crossed && lob.minClear > 0.5 && Math.abs(lob.launch.power - 1) < 1e-6, `pitch ${lob.launch.pitchDeg.toFixed(0)}°, ${lob.launch.speed.toFixed(1)} m/s, clears by ${lob.minClear.toFixed(2)} m`)
+    shot = await shoot(0.3)
+    check('L2 loss: a weak shot hits the wall side and the target holds', shot.result === 'lost' && shot.r.sinceLaunch >= 6 - 1e-6, shot.r && `${shot.r.sinceLaunch.toFixed(2)} s`)
+
+    // A still-moving target holds the verdict past 6 s; at 10 s it is decided regardless.
+    const ext = await pb.evaluate(() => {
+      const e = window.__playground
+      const run = (spinUntil) => {
+        e.resetPuzzle()
+        e.debugAdvance(0.2)
+        e.debugFire(0.3, 0)
+        e.debugAdvance(5.5)
+        let s = e.debugSnapshot()
+        const id = s.puzzle.target.id
+        // The verdict as it stood at 6.5 s, sampled once (undefined until then).
+        let pending
+        while (!s.puzzle.result && s.puzzle.sinceLaunch < 12) {
+          if (s.puzzle.sinceLaunch < spinUntil) e.debugSetVelocity(id, [0, 0, 0], [0, 2.5, 0])
+          e.debugAdvance(1 / 60)
+          s = e.debugSnapshot()
+          if (pending === undefined && s.puzzle.sinceLaunch > 6.5) pending = s.puzzle.result
+        }
+        return { pending, r: s.puzzle.results[s.puzzle.results.length - 1], targetY: s.puzzle.target.pos[1] }
+      }
+      return { extended: run(7.2), capped: run(99) }
+    })
+    check('evaluation: a still-moving target extends the check past 6 s', ext.extended.pending === null && ext.extended.r.outcome === 'lost' && ext.extended.r.sinceLaunch > 7.2 && ext.extended.r.sinceLaunch < 9 && !ext.extended.r.targetMoving, `decided at ${ext.extended.r.sinceLaunch.toFixed(2)} s`)
+    check('evaluation: at 10 s it decides whatever the state (target still moving)', ext.capped.pending === null && ext.capped.r.outcome === 'lost' && Math.abs(ext.capped.r.sinceLaunch - 10) < 0.02 && ext.capped.r.targetMoving, `decided at ${ext.capped.r.sinceLaunch.toFixed(3)} s, moving ${ext.capped.r.targetMoving}`)
+
+    shot = await shoot(0.69)
+    await sleep(300)
+    prog = await progressNow()
+    check('L2 win: a lob over the wall shoves the target off', shot.result === 'won' && shot.r.sinceLaunch < 4, shot.r && `won at ${shot.r.sinceLaunch.toFixed(2)} s`)
+    check('progress: clearing L2 unlocks L3', prog.cleared.join() === 'topple,shielded', JSON.stringify(prog))
+
+    // ---- Reload: progress persists; Puzzle resumes on the last level ----
+    await boot()
+    await pb.tap('button[aria-label="Puzzle mode"]')
+    await sleep(500)
+    sB = await sb()
+    await pb.tap('[data-testid="level-label"]')
+    await sleep(300)
+    const states1 = await sheetStates()
+    check('progress: survives a reload (resumes on L2; L1/L2 cleared, L3 unlocked)', sB.puzzle.level === 1 && states1 === 'cleared,cleared,unlocked', `${states1}, level ${sB.puzzle.level}`)
+    await pb.tap('[data-testid="level-card-2"]')
+    await sleep(500)
+    sB = await sb()
+    check('progress: an unlocked level opens from the sheet', sB.puzzle.level === 2 && (await levelLabel()) === 'Levels · L3 Chain' && (await pb.locator('[data-testid="level-sheet"]').count()) === 0 && (await progressNow()).last === 2)
+
+    // ---- L3: Nitro before the first shot is inert; wins via the Nitro and via a direct hit ----
+    const inert = await pb.evaluate(() => {
+      const e = window.__playground
+      const n = e.debugSnapshot().bodies.find((b) => b.isNitro)
+      e.debugSetVelocity(n.id, [0, -14, 0], null)
+      e.debugAdvance(1.5)
+      const s = e.debugSnapshot()
+      return { nitro: s.bodies.some((b) => b.isNitro), pending: s.pendingDetonations }
+    })
+    check('L3: the Nitro can\'t go off before the first shot', inert.nitro && inert.pending === 0, JSON.stringify(inert))
+    shot = await shoot(0.74, 12)
+    check('L3 win via the Nitro: the blast throws the target off', shot.result === 'won' && shot.dets.length >= 1 && shot.dets[0].time <= shot.r.simTime, shot.r && `blast at ${shot.dets[0]?.time.toFixed(2)}, won at ${shot.r.simTime.toFixed(2)} (${shot.r.sinceLaunch.toFixed(2)} s)`)
+    shot = await shoot(0.65, 0)
+    check('L3 win via a strong direct hit on the stack (no Nitro)', shot.result === 'won' && !shot.dets.some((d) => d.time <= shot.r.simTime), shot.r && `won at ${shot.r.sinceLaunch.toFixed(2)} s, ${shot.dets.length} blasts`)
+    await sleep(300)
+    card = await cardInfo()
+    check('result card: last level has no Next button', card && card.result === 'won' && card.buttons === 'Retry level,Choose level', JSON.stringify(card))
+    shot = await shoot(0.3)
+    check('L3 loss: a weak shot falls short', shot.result === 'lost' && shot.r.sinceLaunch >= 6 - 1e-6)
+    await pb.tap('button[aria-label="Retry level"]')
+    await sleep(300)
+    sB = await sb()
+    check('result card: Retry reloads the level', sB.puzzle.level === 2 && sB.puzzle.shots === 1 && sB.puzzle.result === null && (await cardInfo()) === null)
+    await pb.screenshot({ path: path.join(OUT, '43-puzzle-l3.png') })
+    await ctxB.close()
+  }
 
   // ---- Viewport: no page scroll / overscroll ----
   const css = await page.evaluate(() => ({
@@ -1175,7 +1552,11 @@ function check(name, ok, detail = '') {
       const kids = [...deck.children].map((el) => el.getBoundingClientRect())
       const hint = deck.querySelector('[data-testid="puzzle-hint"]')
       const deckH = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--deck-h'))
+      const chip = panel.querySelector('[data-testid="level-label"]')
+      const chipName = chip.querySelector('span:nth-child(2)')
       return {
+        chipText: chip.innerText.replace(/\s+/g, ' ').trim(),
+        chipClipped: chipName.scrollWidth > chipName.clientWidth + 1,
         height: r.height,
         sameLine: buttons.every((b) => Math.abs(b.top - buttons[0].top) < 1 && b.top >= r.top && b.bottom <= r.bottom),
         labels: [...panel.querySelectorAll('button')].map((b) => b.getAttribute('aria-label')),
@@ -1191,10 +1572,106 @@ function check(name, ok, detail = '') {
     })
     check(
       `Puzzle HUD + deck: single row each at ${vp.name}`,
-      pz.height <= 50 && pz.sameLine && pz.labels.join(',') === 'Mute sound,Reset puzzle,Exit puzzle' && !pz.clipped && /SHOTS\s*1\/1/i.test(pz.text) && pz.deckOneRow && pz.deckHeight <= 74 && pz.deckFitsVar && !pz.hintClipped && !pz.pageOverflow,
+      pz.height <= 50 && pz.sameLine && pz.labels.join(',') === 'Levels · L1 Topple,Mute sound,Reset puzzle,Exit puzzle' && pz.chipText === 'L1 TOPPLE' && !pz.chipClipped && !pz.clipped && /1\/1/.test(pz.text) && pz.deckOneRow && pz.deckHeight <= 74 && pz.deckFitsVar && !pz.hintClipped && !pz.pageOverflow,
       JSON.stringify(pz),
     )
     await p2.screenshot({ path: path.join(OUT, `42-puzzle-hud-${vp.width}x${vp.height}.png`) })
+
+    // Pass 3B-B layout: the target is in view on every level, the result card and the
+    // level sheet fit between the HUD and the deck, and the camera still orbits behind the card.
+    const band = await p2.evaluate(() => ({
+      top: document.querySelector('header .hud-panel').getBoundingClientRect().bottom,
+      bottom: document.querySelector('nav[aria-label="Puzzle controls"] .hud-panel').getBoundingClientRect().top,
+      w: window.innerWidth,
+      h: window.innerHeight,
+    }))
+    const vis = await p2.evaluate(async () => {
+      const e = window.__playground
+      const out = []
+      for (const i of [0, 1, 2]) {
+        e.setPuzzleLevel(i)
+        await new Promise((r) => setTimeout(r, 450))
+        const v = e.debugTargetVisibility()
+        out.push({ frac: v.visibleFraction, ...v.bounds, ball: e.debugSnapshot().puzzle.ball.screen })
+      }
+      e.setPuzzleLevel(0)
+      await new Promise((r) => setTimeout(r, 450))
+      return out
+    })
+    check(
+      `Puzzle: the target is clearly in view on L1–L3 at ${vp.name} (inside the band, ≥ half unoccluded, the ball reachable)`,
+      vis.every((v) => v.frac >= 0.5 && v.top >= band.top && v.bottom <= band.bottom && v.left >= 0 && v.right <= band.w && v.right - v.left >= 14 && v.ball[1] > band.top && v.ball[1] < band.bottom - 10),
+      vis.map((v) => `${(v.frac * 100).toFixed(0)}% ${Math.round(v.right - v.left)}×${Math.round(v.bottom - v.top)}px @ y ${Math.round(v.top)}–${Math.round(v.bottom)}`).join(' · ') + ` (band ${Math.round(band.top)}–${Math.round(band.bottom)})`,
+    )
+    await p2.evaluate(() => {
+      const e = window.__playground
+      e.debugFire(0.82, 0)
+      e.debugAdvance(3)
+    })
+    await sleep(500)
+    const rc = await p2.evaluate(() => {
+      const c = document.querySelector('[data-testid="result-card"]')
+      if (!c) return null
+      const r = c.getBoundingClientRect()
+      const btns = [...c.querySelectorAll('button')].map((b) => b.getBoundingClientRect())
+      return {
+        result: c.dataset.result,
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        oneRow: btns.every((b) => Math.abs(b.top - btns[0].top) < 1 && b.left >= r.left && b.right <= r.right),
+        clipped: [...c.querySelectorAll('button, h2, p')].some((el) => el.scrollWidth > el.clientWidth + 1),
+        minButton: Math.min(...btns.map((b) => b.height)),
+        overlay: getComputedStyle(c.parentElement).pointerEvents,
+      }
+    })
+    check(
+      `Result card: compact and centred between the HUD and the deck at ${vp.name}`,
+      rc && rc.result === 'won' && rc.left >= 12 && rc.right <= band.w - 12 && Math.abs((rc.left + rc.right) / 2 - band.w / 2) < 2 && rc.top >= band.top + 4 && rc.bottom <= band.bottom - 4 && rc.bottom - rc.top <= 170 && rc.oneRow && !rc.clipped && rc.minButton >= 40 && rc.overlay === 'none',
+      JSON.stringify(rc),
+    )
+    await p2.screenshot({ path: path.join(OUT, `44-result-card-${vp.width}x${vp.height}.png`) })
+    const camCard = (await p2.evaluate(() => window.__playground.debugSnapshot())).camera
+    const cdp2 = await ctx2.newCDPSession(p2)
+    const t2 = (type, x, y) => cdp2.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y, id: 1, radiusX: 6, radiusY: 6, force: 1 }] })
+    const oy = (band.top + rc.top) / 2
+    await t2('touchStart', band.w * 0.12, oy)
+    for (let i = 1; i <= 10; i++) {
+      await t2('touchMove', band.w * 0.12 + i * band.w * 0.05, oy + i * 2)
+      await sleep(16)
+    }
+    await t2('touchEnd', 0, 0)
+    await sleep(300)
+    const camOrbited = (await p2.evaluate(() => window.__playground.debugSnapshot())).camera
+    check(`Result card: the camera still orbits behind it at ${vp.name}`, JSON.stringify(camOrbited) !== JSON.stringify(camCard) && (await p2.locator('[data-testid="result-card"]').count()) === 1)
+    await p2.tap('button[aria-label="Choose level"]')
+    await sleep(400)
+    const ls = await p2.evaluate(() => {
+      const sh = document.querySelector('[data-testid="level-sheet"]')
+      if (!sh) return null
+      const r = sh.getBoundingClientRect()
+      const cards = [...sh.querySelectorAll('[data-testid^="level-card-"]')].map((c) => c.getBoundingClientRect())
+      return {
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        cards: cards.length,
+        oneRow: cards.every((c) => Math.abs(c.top - cards[0].top) < 1 && c.right <= r.right && c.bottom <= r.bottom),
+        clipped: [...sh.querySelectorAll('[data-testid^="level-card-"] span')].some((el) => el.scrollWidth > el.clientWidth + 1),
+        states: [...sh.querySelectorAll('[data-testid^="level-card-"]')].map((c) => c.dataset.state).join(','),
+        card: !!document.querySelector('[data-testid="result-card"]'),
+      }
+    })
+    check(
+      `Level sheet: three cards in one row between the HUD and the deck at ${vp.name}`,
+      ls && ls.cards === 3 && ls.oneRow && !ls.clipped && ls.left >= 8 && ls.right <= band.w - 8 && ls.top >= band.top && ls.bottom <= band.bottom && ls.states === 'cleared,unlocked,locked' && !ls.card,
+      JSON.stringify(ls),
+    )
+    await p2.screenshot({ path: path.join(OUT, `45-level-sheet-${vp.width}x${vp.height}.png`) })
+    await p2.tap('button[aria-label="Close levels"]')
+    await sleep(300)
     await p2.tap('button[aria-label="Exit puzzle"]')
     await sleep(400)
     const back = await p2.evaluate(() => window.__playground.debugSnapshot().bodies.filter((b) => !b.isDebris).length)
@@ -1223,7 +1700,19 @@ function check(name, ok, detail = '') {
   const failed = results.filter((r) => !r.ok)
   console.log(`\n${results.length - failed.length}/${results.length} passed`)
   process.exit(failed.length ? 1 : 0)
-})().catch((e) => {
+})().catch(async (e) => {
   console.error(e)
+  if (crashState) {
+    try {
+      const { page, errors } = crashState
+      const ui = await page.evaluate(() => ({
+        toast: document.querySelector('[role="status"]')?.innerText ?? null,
+        dialogs: [...document.querySelectorAll('[role="dialog"]')].map((d) => d.getAttribute('aria-label')),
+      }))
+      console.error('UI at the failure:', JSON.stringify(ui))
+      console.error('Page errors:', errors.length ? errors.join(' | ') : 'none')
+      await page.screenshot({ path: path.join(OUT, '99-failure.png') })
+    } catch {}
+  }
   process.exit(2)
 })

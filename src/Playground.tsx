@@ -22,6 +22,10 @@ import { DEFAULT_THEME, THEMES, isThemeId, peekColorIndex, type ThemeId } from '
 import { usePersistentState } from './hooks/usePersistentState'
 import { Hud } from './components/Hud'
 import { PuzzleHud } from './components/PuzzleHud'
+import { LevelSheet } from './components/LevelSheet'
+import { ResultCard } from './components/ResultCard'
+import { PUZZLE_LEVELS } from './engine/levels'
+import { isUnlocked, levelState, loadProgress, markCleared, saveProgress, type PuzzleProgress } from './puzzleProgress'
 import { ControlDeck, type DrawerTab } from './components/ControlDeck'
 import { SettingsDrawer, type SlotMeta } from './components/SettingsDrawer'
 import { PhotoModal } from './components/PhotoModal'
@@ -52,12 +56,14 @@ const SINGULARITY_NAMES: Record<SingularityType, string> = {
   repulsor: 'repulsor',
 }
 
-const PUZZLE_OFF: PuzzleUiState = { active: false, shots: 0, maxShots: 1, ballState: 'ready' }
+const PUZZLE_OFF: PuzzleUiState = { active: false, level: 0, shots: 0, maxShots: 1, ballState: 'ready', result: null }
 
 function puzzleHintFor(p: PuzzleUiState): string {
-  if (p.ballState === 'aiming') return 'Let go to fire · slide sideways to aim'
+  if (p.ballState === 'aiming') return 'Pull further down to lob higher · let go to fire'
   if (p.shots > 0) return 'Pull the ball back · release to fire'
-  return 'Out of shots · tap Reset to try again'
+  if (p.result === 'won') return 'Target down · pick Next or Retry'
+  if (p.result === 'lost') return 'The target held · tap Retry'
+  return 'Shot away · waiting for it to settle'
 }
 
 const SLOT_COUNT = 3
@@ -107,6 +113,8 @@ export default function Playground({ rapier }: PlaygroundProps) {
   const [toast, setToast] = useState<{ key: number; text: string } | null>(null)
   const [dragging, setDragging] = useState(false)
   const [puzzle, setPuzzle] = useState<PuzzleUiState>(PUZZLE_OFF)
+  const [progress, setProgress] = useState<PuzzleProgress>(loadProgress)
+  const [levelsOpen, setLevelsOpen] = useState(false)
 
   // Latest settings, read once when the engine boots (later changes go through setters).
   const initial = useRef({ gravity, restitution, friction, mode, destructible, theme })
@@ -193,20 +201,26 @@ export default function Playground({ rapier }: PlaygroundProps) {
 
   // While a drawer is open, slide/zoom the arena into the area it leaves uncovered:
   // the strip above it on phones, or the space beside it on wide/landscape screens.
+  // Puzzle mode always frames the range in the band between the HUD and the deck.
   useEffect(() => {
     const engine = engineRef.current
     const sheet = drawerRef.current
     const root = rootRef.current
     if (!engine) return
-    if (!drawer || !sheet || !root) {
+    const drawerOpen = !!drawer && !!sheet
+    if (!root || (!drawerOpen && !puzzle.active)) {
       engine.setFocusRect(null)
       return
     }
     const update = () => {
       const width = root.clientWidth
       const top = (root.querySelector('header')?.getBoundingClientRect().bottom ?? 70) + 6
-      const side = sheet.offsetLeft > width * 0.3
       const toolbarTop = root.querySelector('nav')?.getBoundingClientRect().top ?? root.clientHeight
+      if (!drawerOpen || !sheet) {
+        engine.setFocusRect({ left: 0, top, right: width, bottom: toolbarTop - 6 }, 'band')
+        return
+      }
+      const side = sheet.offsetLeft > width * 0.3
       engine.setFocusRect(
         side
           ? { left: 0, top, right: sheet.offsetLeft - 6, bottom: toolbarTop - 6 }
@@ -215,10 +229,12 @@ export default function Playground({ rapier }: PlaygroundProps) {
     }
     update()
     const ro = new ResizeObserver(update)
-    ro.observe(sheet)
+    if (drawerOpen && sheet) ro.observe(sheet)
     ro.observe(root)
+    const nav = root.querySelector('nav')
+    if (nav) ro.observe(nav)
     return () => ro.disconnect()
-  }, [drawer])
+  }, [drawer, puzzle.active])
 
   useEffect(() => {
     if (!toast) return
@@ -327,21 +343,66 @@ export default function Playground({ rapier }: PlaygroundProps) {
     const engine = engineRef.current
     if (!engine) return
     haptics.tick()
+    setLevelsOpen(false)
     if (engine.isPuzzle) {
       engine.exitPuzzle()
       showToast('Sandbox restored')
-    } else if (engine.enterPuzzle()) {
+      return
+    }
+    // Start on the level played last (if it is still unlocked).
+    const p = loadProgress()
+    const start = isUnlocked(p, p.last) ? p.last : 0
+    if (engine.enterPuzzle(start)) {
       // The Forces drawer doesn't exist in Puzzle mode; close whatever is open.
       setDrawer(null)
-      showToast('Puzzle · knock the stack off its pedestal')
+      showToast(`L${start + 1} ${PUZZLE_LEVELS[start].name} · ${PUZZLE_LEVELS[start].brief}`)
     }
   }, [showToast])
 
   const resetPuzzle = useCallback(() => {
     engineRef.current?.resetPuzzle()
+    setLevelsOpen(false)
     haptics.tick()
-    showToast('Stack rebuilt · shot reloaded')
+    showToast('Level reset · shot reloaded')
   }, [showToast])
+
+  /** Open a level from the sheet or the result card. Locked levels can't be opened. */
+  const selectLevel = useCallback(
+    (index: number) => {
+      const engine = engineRef.current
+      if (!engine?.isPuzzle || !isUnlocked(progress, index)) return
+      if (!engine.setPuzzleLevel(index)) return
+      const next = { ...progress, last: index }
+      setProgress(next)
+      saveProgress(next)
+      setLevelsOpen(false)
+      setDrawer(null)
+      haptics.tick()
+      showToast(`L${index + 1} ${PUZZLE_LEVELS[index].name} · ${PUZZLE_LEVELS[index].brief}`)
+    },
+    [progress, showToast],
+  )
+
+  const openLevels = useCallback(() => {
+    setDrawer(null)
+    setLevelsOpen((o) => !o)
+    haptics.tick()
+  }, [])
+
+  // The result card takes the stage: drop any toast that would sit on top of it.
+  useEffect(() => {
+    if (puzzle.result) setToast(null)
+  }, [puzzle.result])
+
+  // A cleared level unlocks the next one (stored apart from the save slots).
+  useEffect(() => {
+    if (!puzzle.active || puzzle.result !== 'won') return
+    setProgress((p) => {
+      const next = markCleared(p, puzzle.level)
+      if (next !== p) saveProgress(next)
+      return next
+    })
+  }, [puzzle.active, puzzle.result, puzzle.level])
 
   const toggleDrawer = useCallback((tab: DrawerTab) => setDrawer((cur) => (cur === tab ? null : tab)), [])
 
@@ -375,9 +436,13 @@ export default function Playground({ rapier }: PlaygroundProps) {
 
       {puzzle.active ? (
         <PuzzleHud
+          level={puzzle.level}
+          levelName={PUZZLE_LEVELS[puzzle.level]?.name ?? ''}
           shots={puzzle.shots}
           maxShots={puzzle.maxShots}
           muted={muted}
+          levelsOpen={levelsOpen}
+          onLevels={openLevels}
           onMute={() => setMuted((m) => !m)}
           onReset={resetPuzzle}
           onExit={togglePuzzle}
@@ -469,6 +534,28 @@ export default function Playground({ rapier }: PlaygroundProps) {
         onTogglePuzzle={togglePuzzle}
         puzzleHint={puzzleHintFor(puzzle)}
       />
+
+      {puzzle.active && puzzle.result && !levelsOpen && (
+        <ResultCard
+          result={puzzle.result}
+          level={puzzle.level}
+          levelName={PUZZLE_LEVELS[puzzle.level]?.name ?? ''}
+          hasNext={puzzle.level + 1 < PUZZLE_LEVELS.length}
+          onRetry={resetPuzzle}
+          onNext={() => selectLevel(puzzle.level + 1)}
+          onLevels={openLevels}
+        />
+      )}
+
+      {puzzle.active && levelsOpen && (
+        <LevelSheet
+          current={puzzle.level}
+          states={PUZZLE_LEVELS.map((_, i) => levelState(progress, i))}
+          bottom={`calc(${TOOLBAR_OFFSET} + 8px)`}
+          onSelect={selectLevel}
+          onClose={() => setLevelsOpen(false)}
+        />
+      )}
 
       {photo && <PhotoModal blob={photo} onClose={() => setPhoto(null)} />}
     </div>

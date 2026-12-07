@@ -69,7 +69,17 @@ import {
 } from './materials'
 import { createNitroMaterial, type NitroMaterial } from './nitro'
 import { DEFAULT_THEME, THEMES, nextColorIndex, type Theme, type ThemeId } from './themes'
-import { PEDESTAL_TOP, PUZZLE, PuzzleFx, predictTrajectory } from './puzzle'
+import {
+  PUZZLE,
+  PuzzleFx,
+  TARGET_COLOR,
+  aimFromPull,
+  aimVelocity,
+  predictTrajectory,
+  pullForAim,
+  type LaunchAim,
+} from './puzzle'
+import { BLOCK_HALF, PUZZLE_LEVELS, levelPedestalTop, type LevelBox, type PuzzleLevel } from './levels'
 
 export type RapierApi = typeof RAPIER
 
@@ -97,17 +107,25 @@ export interface AudioSink {
   freeze(frozen: boolean): void
   shutter(): void
   launch(power: number): void
+  victory(): void
+  defeat(): void
   cancel(kind: 'tremor'): void
 }
 
 export type BallState = 'ready' | 'aiming' | 'flying'
 
 /** What the UI needs to know about Puzzle mode. */
+export type PuzzleResult = 'won' | 'lost'
+
 export interface PuzzleUiState {
   active: boolean
+  /** Index into PUZZLE_LEVELS. */
+  level: number
   shots: number
   maxShots: number
   ballState: BallState
+  /** The current shot's outcome, once decided (null while undecided / before the shot). */
+  result: PuzzleResult | null
 }
 
 export interface EngineOptions {
@@ -200,9 +218,9 @@ interface PhysObject {
   armed: boolean
   inField: boolean
   inCore: boolean
-  /** Puzzle range body: a stack block or the slingshot ball. */
-  role: 'block' | 'ball' | null
-  /** Never fractures or detonates (the slingshot ball). */
+  /** Puzzle range body: a block (Nitro included), the target or the slingshot ball. */
+  role: PuzzleRole | null
+  /** Never fractures or detonates (the slingshot ball, the target). */
   unbreakable: boolean
 }
 
@@ -231,19 +249,42 @@ interface BodyInit {
   sleeping?: boolean
   /** Start as a kinematic body (the slingshot ball waiting in its cradle). */
   kinematic?: boolean
-  role?: 'block' | 'ball'
+  role?: PuzzleRole
   unbreakable?: boolean
 }
 
+type PuzzleRole = 'block' | 'target' | 'ball'
+
 interface PuzzleState {
+  levelIndex: number
+  level: PuzzleLevel
+  /** Where the ball waits in the cradle (the aim plane passes through it). */
+  anchor: THREE.Vector3
   shots: number
   maxShots: number
   fired: boolean
   ballState: BallState
   ball: PhysObject | null
-  pedestal: RAPIER.RigidBody
-  pedestalCollider: number
+  target: PhysObject | null
+  /** Fixed body carrying the pedestal and wall colliders. */
+  scenery: RAPIER.RigidBody
+  sceneryColliders: number[]
+  /** The target has fallen off once its centre is below this height. */
+  winBelow: number
+  /** Sim time the current shot was fired (null before it). */
+  launchedAt: number | null
+  /** Decided once per shot. */
+  result: PuzzleResult | null
 }
+
+/** Special palette indices (theme-independent colours). */
+const TARGET_INDEX = -2
+const STONE_INDEX = -3
+const HEAVY_INDEX = -4
+const STONE_COLOR = '#d2c4ad'
+const HEAVY_COLOR = '#7d7871'
+/** Heavy blocks (density at or above this) get the darker colour. */
+const HEAVY_DENSITY = 4
 
 /** The sandbox as it was when Puzzle mode started (kept in memory only). */
 interface SandboxStash {
@@ -253,6 +294,8 @@ interface SandboxStash {
   restitution: number
   friction: number
   destructible: boolean
+  /** Where the player's camera was (Puzzle mode reframes it). */
+  camera: { position: THREE.Vector3; target: THREE.Vector3 }
 }
 
 interface LaunchDrag {
@@ -334,6 +377,15 @@ const _hot = new THREE.Color('#ff8a3a')
 const _void = new THREE.Color('#03050a')
 const _tmpColor = new THREE.Color()
 const _up = new THREE.Vector3(0, 1, 0)
+const _pull = new THREE.Vector3()
+const _arenaCenter = new THREE.Vector3(0, 2, 0)
+/** Default Puzzle camera: view angle from vertical, and how much of the band the range may fill. */
+const PUZZLE_VIEW = { polarDeg: 62, fill: 0.9 }
+const _puzzleViewDir = new THREE.Vector3(
+  0,
+  Math.cos(THREE.MathUtils.degToRad(PUZZLE_VIEW.polarDeg)),
+  Math.sin(THREE.MathUtils.degToRad(PUZZLE_VIEW.polarDeg)),
+)
 
 function easeOutBack(t: number): number {
   const c1 = 1.70158
@@ -417,6 +469,24 @@ export class PhysicsEngine {
   private stash: SandboxStash | null = null
   private launch: LaunchDrag | null = null
   private readonly puzzleFx: PuzzleFx
+  /** Diagnostics: every puzzle result decided since entering Puzzle mode. */
+  private puzzleResults: {
+    level: number
+    outcome: PuzzleResult
+    sinceLaunch: number
+    simTime: number
+    targetY: number | null
+    targetMoving: boolean
+    settled: boolean
+  }[] = []
+  private lastLaunch: {
+    power: number
+    pitchDeg: number
+    yawDeg: number
+    speed: number
+    from: number[]
+    velocity: number[]
+  } | null = null
   private tremor: { t: number; duration: number; bounces: number } | null = null
   /** Sim times of the last tremor (diagnostics / tests). */
   private lastTremor: { start: number; end: number | null } | null = null
@@ -473,6 +543,12 @@ export class PhysicsEngine {
 
   /** Screen-space framing: lets the arena slide/zoom into the area left uncovered by the dock. */
   private view = { cx: 0.5, cy: 0.5, zoom: 1 }
+  /** Test hook: exact drop points for the next spawn() calls. */
+  private spawnPlacements: THREE.Vector3[] = []
+  /** Puzzle mode: the visible band between the HUD and the deck (CSS px). */
+  private puzzleBand: { left: number; top: number; right: number; bottom: number } | null = null
+  /** The camera is where resetCamera put it (the player hasn't orbited since). */
+  private cameraAtDefault = true
   private viewTarget = { cx: 0.5, cy: 0.5, zoom: 1 }
 
   private fpsFrames = 0
@@ -644,6 +720,7 @@ export class PhysicsEngine {
     this.controls.maxPolarAngle = Math.PI * 0.49
     this.controls.target.set(0, 2, 0)
     this.controls.addEventListener('change', this.onControlsChange)
+    this.controls.addEventListener('start', this.onControlsStart)
     this.applyModeToControls()
 
     this.resizeObserver = new ResizeObserver(() => this.resize())
@@ -701,16 +778,22 @@ export class PhysicsEngine {
     if (!this.ensureCapacity(1)) return
     const g = this.gravityY
     const spread = Math.min(ARENA.halfX, ARENA.halfZ) - 1.2
-    const pos = new THREE.Vector3(
-      (Math.random() * 2 - 1) * spread,
-      // Drop in from the side gravity pulls away from; float in the middle for zero-G.
-      g > 0.01 ? 1.2 + Math.random() * 0.8 : g < -0.01 ? ARENA.height - 1.3 - Math.random() * 0.6 : ARENA.height * 0.5,
-      (Math.random() * 2 - 1) * spread,
-    )
-    const quat = new THREE.Quaternion().setFromEuler(
-      new THREE.Euler(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI),
-    )
-    const rnd = () => (Math.random() - 0.5) * 2
+    // Tests can queue exact drop points (upright, no spin) for the next spawns.
+    const placed = this.spawnPlacements.shift()
+    const pos =
+      placed ??
+      new THREE.Vector3(
+        (Math.random() * 2 - 1) * spread,
+        // Drop in from the side gravity pulls away from; float in the middle for zero-G.
+        g > 0.01 ? 1.2 + Math.random() * 0.8 : g < -0.01 ? ARENA.height - 1.3 - Math.random() * 0.6 : ARENA.height * 0.5,
+        (Math.random() * 2 - 1) * spread,
+      )
+    const quat = placed
+      ? new THREE.Quaternion()
+      : new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI),
+        )
+    const rnd = () => (placed ? 0 : (Math.random() - 0.5) * 2)
     this.createBody({
       form: spawnForm(kind),
       material: kind,
@@ -834,27 +917,109 @@ export class PhysicsEngine {
     const aspect = this.camera.aspect || 1
     const vFov = THREE.MathUtils.degToRad(this.camera.fov)
     const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect)
-    const needH = (ARENA.halfX * 1.32) / Math.tan(hFov / 2)
-    const needV = (ARENA.height * 0.62) / Math.tan(vFov / 2)
-    const dist = THREE.MathUtils.clamp(Math.max(needH, needV), 11, 30)
-    const polar = THREE.MathUtils.degToRad(57)
     // Drop any leftover orbit momentum first (damping would keep turning the
     // camera for a few frames after the reset otherwise).
     this.controls.enableDamping = false
     this.controls.update()
     this.controls.enableDamping = true
-    this.controls.target.set(0, 2, 0)
-    this.camera.position.set(0, 2 + Math.cos(polar) * dist, Math.sin(polar) * dist)
+    if (this.puzzle) {
+      // Puzzle: fit just this level's range into the band the HUD and deck leave.
+      const { look, dist } = this.fitPuzzleCamera(this.puzzle.level)
+      this.controls.target.copy(look)
+      this.camera.position.copy(look).addScaledVector(_puzzleViewDir, dist)
+      this.controls.maxDistance = 34
+      this.controls.update()
+      this.cameraAtDefault = true
+      this.needsRender = true
+      return
+    }
+    // Sandbox: the whole arena.
+    const needH = (ARENA.halfX * 1.32) / Math.tan(hFov / 2)
+    const needV = (ARENA.height * 0.62) / Math.tan(vFov / 2)
+    const dist = THREE.MathUtils.clamp(Math.max(needH, needV), 11, 30)
+    const polar = THREE.MathUtils.degToRad(57)
+    const target = _arenaCenter
+    this.controls.target.copy(target)
+    this.camera.position.set(target.x, target.y + Math.cos(polar) * dist, target.z + Math.sin(polar) * dist)
     this.controls.maxDistance = Math.max(34, dist * 1.4)
     this.controls.update()
     this.needsRender = true
   }
 
   /**
+   * The default Puzzle view: looking down the range at a fixed angle, at the
+   * distance that fits the level (cradle, pedestal, blocks and the target marker)
+   * inside the visible band, with the look-at point centred on that content.
+   */
+  private fitPuzzleCamera(level: PuzzleLevel): { look: THREE.Vector3; dist: number } {
+    const w = Math.max(1, this.host.clientWidth)
+    const h = Math.max(1, this.host.clientHeight)
+    const band = this.puzzleBand ?? { left: 0, top: 0, right: w, bottom: h }
+    const fitX = ((band.right - band.left) / w) * PUZZLE_VIEW.fill
+    const fitY = ((band.bottom - band.top) / h) * PUZZLE_VIEW.fill
+    const pts: THREE.Vector3[] = []
+    // The ball in its cradle (the pad and fork feet may run under the deck).
+    const [bx, by, bz] = level.ball
+    const r = PUZZLE.ballRadius
+    pts.push(new THREE.Vector3(bx, by + r, bz), new THREE.Vector3(bx, by - r, bz + r))
+    pts.push(new THREE.Vector3(bx - r, by, bz), new THREE.Vector3(bx + r, by, bz))
+    const boxTop = (c: readonly number[], hx: number, hy: number, hz: number) => {
+      for (const sx of [-1, 1]) for (const sz of [-1, 1]) pts.push(new THREE.Vector3(c[0] + sx * hx, c[1] + hy, c[2] + sz * hz))
+    }
+    boxTop(level.pedestal.center, ...level.pedestal.half)
+    for (const wall of level.walls) boxTop(wall.center, ...wall.half)
+    for (const b of level.blocks) {
+      const [hx, hy, hz] = b.half ?? (b.kind === 'nitro' ? [0.475, 0.475, 0.475] : [BLOCK_HALF, BLOCK_HALF, BLOCK_HALF])
+      boxTop(b.pos, hx, hy, hz)
+      if (b.kind === 'target') pts.push(new THREE.Vector3(b.pos[0], b.pos[1] + hy + 0.5, b.pos[2]))
+    }
+    const cam = new THREE.PerspectiveCamera(this.camera.fov, w / h, 0.1, 200)
+    const look = new THREE.Box3().setFromPoints(pts).getCenter(new THREE.Vector3())
+    const extent = (dist: number) => {
+      cam.position.copy(look).addScaledVector(_puzzleViewDir, dist)
+      cam.lookAt(look)
+      cam.updateMatrixWorld()
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity
+      for (const p of pts) {
+        const q = _v1.copy(p).project(cam)
+        x0 = Math.min(x0, q.x)
+        x1 = Math.max(x1, q.x)
+        y0 = Math.min(y0, q.y)
+        y1 = Math.max(y1, q.y)
+      }
+      return { w: x1 - x0, h: y1 - y0, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 }
+    }
+    let dist = 12
+    const tanV = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2)
+    for (let iter = 0; iter < 4; iter++) {
+      let lo = 3
+      let hi = 40
+      for (let k = 0; k < 28; k++) {
+        const mid = (lo + hi) / 2
+        const e = extent(mid)
+        if (e.w <= 2 * fitX && e.h <= 2 * fitY) hi = mid
+        else lo = mid
+      }
+      dist = hi
+      // Re-centre the content (the projection isn't linear in depth, so iterate).
+      const e = extent(dist)
+      const up = _v2.setFromMatrixColumn(cam.matrixWorld, 1).normalize()
+      const right = _v3.setFromMatrixColumn(cam.matrixWorld, 0).normalize()
+      look.addScaledVector(up, e.cy * tanV * dist).addScaledVector(right, e.cx * tanV * cam.aspect * dist)
+    }
+    return { look, dist: THREE.MathUtils.clamp(dist, 4, 30) }
+  }
+
+  /**
    * Frame the arena inside a rectangle of the canvas (CSS px), e.g. the area left
    * uncovered by an open drawer. Pass null to use the full screen again.
+   * 'zoom' scales the whole view into the rectangle; 'band' only moves its centre
+   * there (Puzzle mode, which fits its own camera to the band instead).
    */
-  setFocusRect(rect: { left: number; top: number; right: number; bottom: number } | null): void {
+  setFocusRect(
+    rect: { left: number; top: number; right: number; bottom: number } | null,
+    fit: 'zoom' | 'band' = 'zoom',
+  ): void {
     const w = Math.max(1, this.host.clientWidth)
     const h = Math.max(1, this.host.clientHeight)
     if (!rect) {
@@ -868,7 +1033,19 @@ export class PhysicsEngine {
     this.viewTarget = {
       cx: (left + right) / 2 / w,
       cy: (top + bottom) / 2 / h,
-      zoom: THREE.MathUtils.clamp(Math.min((right - left) / w, (bottom - top) / h), 0.5, 1),
+      zoom: fit === 'band' ? 1 : THREE.MathUtils.clamp(Math.min((right - left) / w, (bottom - top) / h), 0.5, 1),
+    }
+    if (fit === 'band') {
+      const prev = this.puzzleBand
+      this.puzzleBand = { left, top, right, bottom }
+      const changed =
+        !prev ||
+        Math.abs(prev.top - top) > 1 ||
+        Math.abs(prev.bottom - bottom) > 1 ||
+        Math.abs(prev.right - prev.left - (right - left)) > 1
+      // Refit the default Puzzle view when the band changes (rotation, deck swap),
+      // unless the player has moved the camera since.
+      if (changed && this.puzzle && this.cameraAtDefault) this.resetCamera()
     }
   }
 
@@ -932,7 +1109,15 @@ export class PhysicsEngine {
   }
 
   private colorFor(index: number, shade: number): THREE.Color {
-    if (index < 0) return new THREE.Color('#ffffff') // Nitro: the texture carries the colour
+    if (index < 0) {
+      // Puzzle pieces keep fixed colours in every theme; Nitro's texture carries its own.
+      const fixed =
+        index === TARGET_INDEX ? TARGET_COLOR : index === STONE_INDEX ? STONE_COLOR : index === HEAVY_INDEX ? HEAVY_COLOR : null
+      if (!fixed) return new THREE.Color('#ffffff')
+      const c = new THREE.Color().setStyle(fixed, THREE.SRGBColorSpace)
+      if (shade) c.offsetHSL(0, 0, shade)
+      return c
+    }
     const palette = this.theme.shapes
     const c = new THREE.Color().setStyle(palette[index % palette.length], THREE.SRGBColorSpace)
     if (shade) c.offsetHSL(0, 0, shade)
@@ -1054,7 +1239,7 @@ export class PhysicsEngine {
    * save serializer (debris skipped, sliced sizes kept) into memory only — the
    * save slots are never touched — and restored through loadScene on exit.
    */
-  enterPuzzle(): boolean {
+  enterPuzzle(levelIndex = 0): boolean {
     if (this.disposed || this.puzzle) return false
     this.stash = {
       scene: this.serializeScene(),
@@ -1063,6 +1248,7 @@ export class PhysicsEngine {
       restitution: this.restitution,
       friction: this.friction,
       destructible: this.destructible,
+      camera: { position: this.camera.position.clone(), target: this.controls.target.clone() },
     }
     // Clean slate: no gestures, no quake (gravity restored), no singularity (its
     // drone fades out), and the clock running.
@@ -1080,33 +1266,12 @@ export class PhysicsEngine {
     this.setGravity(PUZZLE.gravity)
     this.setMaterial(PUZZLE.restitution, PUZZLE.friction)
     this.destructible = true
-
-    const R = this.R
-    const pedestal = this.world.createRigidBody(R.RigidBodyDesc.fixed())
-    const { pedestalCenter: pc, pedestalHalf: ph } = PUZZLE
-    const collider = this.world.createCollider(
-      R.ColliderDesc.cuboid(ph.x, ph.y, ph.z)
-        .setTranslation(pc.x, pc.y, pc.z)
-        .setFriction(1)
-        .setRestitution(0)
-        .setFrictionCombineRule(R.CoefficientCombineRule.Min)
-        .setRestitutionCombineRule(R.CoefficientCombineRule.Max)
-        .setContactForceEventThreshold(1e12),
-      pedestal,
-    )
-    // Treat the pedestal top like the floor: impacts on it ring, rumble and can fracture.
-    this.arenaSurfaces.set(collider.handle, { normal: new THREE.Vector3(0, 1, 0), axis: 'y', coord: PEDESTAL_TOP })
-    this.puzzle = {
-      shots: PUZZLE.maxShots,
-      maxShots: PUZZLE.maxShots,
-      fired: false,
-      ballState: 'ready',
-      ball: null,
-      pedestal,
-      pedestalCollider: collider.handle,
-    }
+    this.puzzleResults = []
+    this.lastLaunch = null
+    this.puzzle = this.buildRange(levelIndex)
     this.spawnPuzzleBodies()
     this.puzzleFx.setVisible(true)
+    this.resetCamera()
     this.applyModeToControls()
     this.markActive()
     this.notifyPuzzle()
@@ -1118,11 +1283,7 @@ export class PhysicsEngine {
     const p = this.puzzle
     if (!p) return false
     if (this.launch) this.endLaunch(false)
-    for (const obj of [...this.alive]) this.despawn(obj, 'instant')
-    this.fractureQueue = []
-    this.detonations = []
-    this.arenaSurfaces.delete(p.pedestalCollider)
-    this.world.removeRigidBody(p.pedestal)
+    this.clearRange(p)
     this.puzzleFx.setVisible(false)
     this.puzzle = null
     const stash = this.stash
@@ -1135,6 +1296,12 @@ export class PhysicsEngine {
       // the scene; put the clock back the way the player left it.
       this.loadScene(stash.scene)
       this.setFrozen(stash.frozen)
+      this.controls.enableDamping = false
+      this.controls.update()
+      this.controls.enableDamping = true
+      this.controls.target.copy(stash.camera.target)
+      this.camera.position.copy(stash.camera.position)
+      this.controls.update()
     }
     this.applyModeToControls()
     this.markActive()
@@ -1142,49 +1309,153 @@ export class PhysicsEngine {
     return true
   }
 
-  /** Rebuild the stack and reload the shot. */
+  /** Rebuild the level and reload the shot (any pending result is dropped). */
   resetPuzzle(): void {
     const p = this.puzzle
     if (!p) return
     if (this.launch) this.endLaunch(false)
-    for (const obj of [...this.alive]) this.despawn(obj, 'instant')
-    this.fractureQueue = []
-    this.detonations = []
+    this.clearBodies()
     p.shots = p.maxShots
     p.fired = false
     p.ballState = 'ready'
+    p.launchedAt = null
+    p.result = null
     this.spawnPuzzleBodies()
     this.markActive()
     this.notifyPuzzle()
   }
 
+  /** Switch to another level (the UI only offers unlocked ones). */
+  setPuzzleLevel(index: number): boolean {
+    const p = this.puzzle
+    if (!p || !Number.isInteger(index) || index < 0 || index >= PUZZLE_LEVELS.length) return false
+    if (this.launch) this.endLaunch(false)
+    this.clearRange(p)
+    this.puzzle = this.buildRange(index)
+    this.spawnPuzzleBodies()
+    this.resetCamera()
+    this.applyModeToControls()
+    this.markActive()
+    this.notifyPuzzle()
+    return true
+  }
+
+  get puzzleLevelCount(): number {
+    return PUZZLE_LEVELS.length
+  }
+
+  /** The level's fixed scenery (pedestal + walls) and a fresh puzzle state. */
+  private buildRange(levelIndex: number): PuzzleState {
+    const index = THREE.MathUtils.clamp(Math.floor(levelIndex) || 0, 0, PUZZLE_LEVELS.length - 1)
+    const level = PUZZLE_LEVELS[index]
+    const R = this.R
+    const scenery = this.world.createRigidBody(R.RigidBodyDesc.fixed())
+    const sceneryColliders: number[] = []
+    const addBox = (box: LevelBox, surface: ArenaSurface) => {
+      const [hx, hy, hz] = box.half
+      const [cx, cy, cz] = box.center
+      const collider = this.world.createCollider(
+        R.ColliderDesc.cuboid(hx, hy, hz)
+          .setTranslation(cx, cy, cz)
+          .setFriction(1)
+          .setRestitution(0)
+          .setFrictionCombineRule(R.CoefficientCombineRule.Min)
+          .setRestitutionCombineRule(R.CoefficientCombineRule.Max)
+          .setContactForceEventThreshold(1e12),
+        scenery,
+      )
+      // Impacts on the scenery ring, rumble and can fracture, like the arena itself.
+      this.arenaSurfaces.set(collider.handle, surface)
+      sceneryColliders.push(collider.handle)
+    }
+    const top = levelPedestalTop(level)
+    addBox(level.pedestal, { normal: new THREE.Vector3(0, 1, 0), axis: 'y', coord: top })
+    for (const wall of level.walls) {
+      addBox(wall, { normal: new THREE.Vector3(0, 0, 1), axis: 'z', coord: wall.center[2] + wall.half[2] })
+    }
+    this.puzzleFx.setLevel(level)
+    return {
+      levelIndex: index,
+      level,
+      anchor: new THREE.Vector3(...level.ball),
+      shots: PUZZLE.maxShots,
+      maxShots: PUZZLE.maxShots,
+      fired: false,
+      ballState: 'ready',
+      ball: null,
+      target: null,
+      scenery,
+      sceneryColliders,
+      // More than half a block height below the pedestal top.
+      winBelow: top - BLOCK_HALF,
+      launchedAt: null,
+      result: null,
+    }
+  }
+
+  private clearBodies(): void {
+    for (const obj of [...this.alive]) this.despawn(obj, 'instant')
+    this.fractureQueue = []
+    this.detonations = []
+    this.explosions.clear()
+    this.calmTime = 0
+  }
+
+  private clearRange(p: PuzzleState): void {
+    this.clearBodies()
+    for (const h of p.sceneryColliders) this.arenaSurfaces.delete(h)
+    this.world.removeRigidBody(p.scenery)
+  }
+
   /**
-   * The test stack (asleep, unbreakable until the first shot) and the heavy ball,
-   * held kinematic in the slingshot cradle until it is fired.
+   * The level's blocks (asleep, unbreakable until the first shot), the target and
+   * the heavy ball, held kinematic in the slingshot cradle until it is fired.
    */
   private spawnPuzzleBodies(): void {
     const p = this.puzzle
     if (!p) return
-    const { pedestalCenter: pc, stackCount, anchor, ballRadius, ballMass } = PUZZLE
-    const h = CUBE_FORM().d.x
-    for (let i = 0; i < stackCount; i++) {
-      const block = this.createBody({
-        form: CUBE_FORM(),
-        material: 'cube',
-        pos: new THREE.Vector3(pc.x, PEDESTAL_TOP + h + i * (h * 2 + 0.002), pc.z),
-        quat: new THREE.Quaternion(),
-        colorIndex: i,
-        popIn: true,
-        sleeping: true,
-        role: 'block',
-      })
-      block.graceUntil = Infinity // no breaking while the stack settles, until the first shot
-      block.awaitingFirstImpact = false
+    const { ballRadius, ballMass } = PUZZLE
+    p.target = null
+    for (const b of p.level.blocks) {
+      const pos = new THREE.Vector3(...b.pos)
+      let obj: PhysObject
+      if (b.kind === 'nitro') {
+        obj = this.createBody({
+          form: NITRO_FORM(),
+          material: 'nitro',
+          pos,
+          quat: new THREE.Quaternion(),
+          colorIndex: -1,
+          popIn: true,
+          sleeping: true,
+          role: 'block',
+        })
+      } else {
+        const [hx, hy, hz] = b.half ?? [BLOCK_HALF, BLOCK_HALF, BLOCK_HALF]
+        const density = b.density ?? PUZZLE.blockDensity
+        const target = b.kind === 'target'
+        obj = this.createBody({
+          form: makeForm('box', hx, hy, hz),
+          material: 'cube',
+          pos,
+          quat: new THREE.Quaternion(),
+          mass: density * 8 * hx * hy * hz,
+          colorIndex: target ? TARGET_INDEX : density >= HEAVY_DENSITY ? HEAVY_INDEX : STONE_INDEX,
+          popIn: true,
+          sleeping: true,
+          role: target ? 'target' : 'block',
+          // The target never shatters: it has to be knocked off whole.
+          unbreakable: target,
+        })
+        if (target) p.target = obj
+      }
+      obj.graceUntil = Infinity // no breaking or detonating until the first shot
+      obj.awaitingFirstImpact = false
     }
     p.ball = this.createBody({
       form: makeForm('sphere', ballRadius),
       material: 'launcher',
-      pos: anchor.clone(),
+      pos: p.anchor.clone(),
       quat: new THREE.Quaternion(),
       mass: ballMass,
       colorIndex: 3,
@@ -1193,16 +1464,18 @@ export class PhysicsEngine {
       role: 'ball',
       unbreakable: true,
     })
-    this.puzzleFx.updateBands(anchor)
+    this.puzzleFx.updateBands(p.anchor)
   }
 
   private notifyPuzzle(): void {
     const p = this.puzzle
     this.opts.onPuzzleChange?.({
       active: p !== null,
+      level: p?.levelIndex ?? 0,
       shots: p?.shots ?? 0,
       maxShots: p?.maxShots ?? PUZZLE.maxShots,
       ballState: p?.ballState ?? 'ready',
+      result: p?.result ?? null,
     })
   }
 
@@ -1229,31 +1502,37 @@ export class PhysicsEngine {
     return Math.hypot(clientX - cx, clientY - cy) <= Math.max(PUZZLE.touchRadius, pr * 1.3)
   }
 
+  /** Keep a pouch position inside the reachable space (above the floor, inside the arena). */
+  private clampPouch(pouch: THREE.Vector3): void {
+    const r = PUZZLE.ballRadius
+    pouch.y = Math.max(pouch.y, r + 0.12)
+    pouch.x = THREE.MathUtils.clamp(pouch.x, -ARENA.halfX + r, ARENA.halfX - r)
+    pouch.z = THREE.MathUtils.clamp(pouch.z, -ARENA.halfZ + r, ARENA.halfZ - r)
+  }
+
   /** Move the pouch to the finger's point on the fixed aim plane and refresh the arc. */
   private updateLaunch(clientX: number, clientY: number): void {
     const l = this.launch
-    if (!l) return
-    const { anchor, aimNormal, maxPull, ballRadius } = PUZZLE
-    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(aimNormal, anchor)
+    const p = this.puzzle
+    if (!l || !p) return
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(PUZZLE.aimNormal, p.anchor)
     if (!this.pointerToPlane(clientX, clientY, plane, _v2)) return
-    const pull = _v2.sub(anchor)
-    if (pull.length() > maxPull) pull.setLength(maxPull)
-    l.pouch.copy(anchor).add(pull)
-    l.pouch.y = Math.max(l.pouch.y, ballRadius + 0.12)
-    l.pouch.x = THREE.MathUtils.clamp(l.pouch.x, -ARENA.halfX + ballRadius, ARENA.halfX - ballRadius)
-    l.pouch.z = THREE.MathUtils.clamp(l.pouch.z, -ARENA.halfZ + ballRadius, ARENA.halfZ - ballRadius)
-    const v = this.launchVelocity(l.pouch, _v3)
-    const n = v ? predictTrajectory(l.pouch, v, PUZZLE.gravity, ARENA, this.puzzleFx.trajectory) : 0
+    const pull = _v2.sub(p.anchor)
+    if (pull.length() > PUZZLE.maxPull) pull.setLength(PUZZLE.maxPull)
+    l.pouch.copy(p.anchor).add(pull)
+    this.clampPouch(l.pouch)
+    const aim = this.launchAim(l.pouch)
+    const n = aim
+      ? predictTrajectory(l.pouch, aimVelocity(aim, _v3), PUZZLE.gravity, ARENA, this.puzzleFx.trajectory)
+      : 0
     this.puzzleFx.setTrajectory(n)
     this.needsRender = true
   }
 
-  /** Launch velocity for a pouch position, or null when the pull is too short to fire. */
-  private launchVelocity(pouch: THREE.Vector3, out: THREE.Vector3): THREE.Vector3 | null {
-    out.subVectors(PUZZLE.anchor, pouch)
-    const len = out.length()
-    if (len < PUZZLE.minPull) return null
-    return out.setLength((Math.min(len, PUZZLE.maxPull) / PUZZLE.maxPull) * PUZZLE.maxLaunchSpeed)
+  /** The aim for a pouch position, or null when the pull is too short to fire. */
+  private launchAim(pouch: THREE.Vector3): LaunchAim | null {
+    const p = this.puzzle
+    return p ? aimFromPull(_pull.subVectors(pouch, p.anchor)) : null
   }
 
   /** Finger lifted: fire if the pull was long enough, otherwise let the ball return to the cradle. */
@@ -1268,24 +1547,112 @@ export class PhysicsEngine {
       /* pointer already gone */
     }
     this.puzzleFx.setTrajectory(0)
-    const ball = p?.ball
-    const v = fire ? this.launchVelocity(l.pouch, new THREE.Vector3()) : null
-    if (p && ball?.body && v && p.shots > 0) {
-      ball.body.setBodyType(this.R.RigidBodyType.Dynamic, true)
-      ball.body.setLinvel({ x: v.x, y: v.y, z: v.z }, true)
-      ball.body.setAngvel({ x: -v.z * 0.6, y: 0, z: v.x * 0.6 }, true)
-      p.shots--
-      p.fired = true
-      p.ballState = 'flying'
-      // From the first shot on, the stack can break.
-      for (const obj of this.alive) if (obj.role === 'block') obj.graceUntil = this.simTime
-      this.puzzleFx.updateBands(PUZZLE.anchor)
-      haptics.launch()
-      this.audio?.launch(v.length() / PUZZLE.maxLaunchSpeed)
+    const aim = fire ? this.launchAim(l.pouch) : null
+    if (p && aim && p.shots > 0 && p.ball?.body) {
+      this.fireBall(aim)
     } else if (p) {
       p.ballState = 'ready'
     }
     this.applyModeToControls()
+    this.markActive()
+    this.notifyPuzzle()
+  }
+
+  /** Release the ball with an aim: one shot spent, the level goes live and the result clock starts. */
+  private fireBall(aim: LaunchAim): void {
+    const p = this.puzzle
+    const ball = p?.ball
+    if (!p || !ball?.body) return
+    const v = aimVelocity(aim, new THREE.Vector3())
+    ball.body.setBodyType(this.R.RigidBodyType.Dynamic, true)
+    ball.body.setLinvel({ x: v.x, y: v.y, z: v.z }, true)
+    ball.body.setAngvel({ x: -v.z * 0.6, y: 0, z: v.x * 0.6 }, true)
+    p.shots--
+    p.fired = true
+    p.ballState = 'flying'
+    p.launchedAt = this.simTime
+    p.result = null
+    // From the first shot on, blocks can break and Nitro can go off.
+    for (const obj of this.alive) if (obj.role === 'block' || obj.role === 'target') obj.graceUntil = this.simTime
+    this.lastLaunch = {
+      power: aim.power,
+      pitchDeg: THREE.MathUtils.radToDeg(aim.pitch),
+      yawDeg: THREE.MathUtils.radToDeg(aim.yaw),
+      speed: aim.speed,
+      from: ball.currPos.toArray(),
+      velocity: v.toArray(),
+    }
+    this.puzzleFx.updateBands(p.anchor)
+    haptics.launch()
+    this.audio?.launch(aim.power)
+  }
+
+  /**
+   * Decide the shot, once. A win is immediate: the target's centre dropped more
+   * than half a block below the pedestal top. A loss waits until everything has
+   * settled, checked from PUZZLE.settleFrom s after launch, and is forced at
+   * PUZZLE.settleMax s (a still-moving target keeps it open until then).
+   */
+  private evaluatePuzzle(): void {
+    const p = this.puzzle
+    if (!p || !p.fired || p.result || p.launchedAt === null) return
+    const target = p.target
+    if (!target?.body) return
+    const since = this.simTime - p.launchedAt
+    if (target.currPos.y < p.winBelow) {
+      this.decidePuzzle('won', since)
+    } else if (since >= PUZZLE.settleMax - 1e-6) {
+      this.decidePuzzle('lost', since)
+    } else if (since >= PUZZLE.settleFrom - 1e-6 && this.puzzleSettled()) {
+      this.decidePuzzle('lost', since)
+    }
+  }
+
+  private isSettled(obj: PhysObject): boolean {
+    const body = obj.body
+    if (!body || body.isSleeping()) return true
+    const lv = body.linvel()
+    const av = body.angvel()
+    return (
+      lv.x * lv.x + lv.y * lv.y + lv.z * lv.z <= PUZZLE.settleSpeed ** 2 &&
+      av.x * av.x + av.y * av.y + av.z * av.z <= PUZZLE.settleSpin ** 2
+    )
+  }
+
+  /** Every body at rest (asleep or slower than the settle thresholds), nothing about to go off. */
+  private puzzleSettled(): boolean {
+    if (this.detonations.length || this.fractureQueue.length) return false
+    for (const obj of this.alive) if (obj.dieT === null && !this.isSettled(obj)) return false
+    return true
+  }
+
+  /** The target while the marker should show (alive, shot not yet decided). */
+  private markedTarget(): PhysObject | null {
+    const p = this.puzzle
+    const t = p?.target
+    return p && t && t.body && t.dieT === null && !p.result ? t : null
+  }
+
+  private decidePuzzle(outcome: PuzzleResult, since: number): void {
+    const p = this.puzzle
+    if (!p || p.result) return
+    p.result = outcome
+    const target = p.target
+    this.puzzleResults.push({
+      level: p.levelIndex,
+      outcome,
+      sinceLaunch: since,
+      simTime: this.simTime,
+      targetY: target?.currPos.y ?? null,
+      targetMoving: target ? !this.isSettled(target) : false,
+      settled: this.puzzleSettled(),
+    })
+    if (outcome === 'won') {
+      this.audio?.victory()
+      haptics.victory()
+    } else {
+      this.audio?.defeat()
+    }
     this.markActive()
     this.notifyPuzzle()
   }
@@ -1384,6 +1751,11 @@ export class PhysicsEngine {
 
   // ---------- Test / debug hooks (exposed on window in dev builds only) ----------
 
+  /** The next spawn() calls (e.g. the spawn buttons) drop at these points, upright and without spin. */
+  debugQueueSpawns(points: [number, number, number][]): void {
+    this.spawnPlacements = points.map(([x, y, z]) => new THREE.Vector3(x, y, z))
+  }
+
   /** Spawn at an exact spot with no spawn grace (for deterministic tests). */
   debugSpawnAt(kind: ShapeKind, x: number, y: number, z: number, yaw = 0): number {
     if (!this.ensureCapacity(1)) return -1
@@ -1411,6 +1783,97 @@ export class PhysicsEngine {
     if (!obj?.isNitro) return false
     this.queueDetonation(obj, 0)
     return true
+  }
+
+  /** Fire the puzzle ball as if pulled with `power` (0..1) at a heading in degrees (+ = toward +x). */
+  debugFire(power: number, yawDeg = 0): boolean {
+    const p = this.puzzle
+    const ball = p?.ball
+    if (!p || !ball?.body || p.shots <= 0 || p.ballState === 'flying') return false
+    if (this.launch) this.endLaunch(false)
+    const pouch = pullForAim(power, THREE.MathUtils.degToRad(yawDeg), new THREE.Vector3()).add(p.anchor)
+    this.clampPouch(pouch)
+    const aim = this.launchAim(pouch)
+    if (!aim) return false
+    ball.body.setTranslation({ x: pouch.x, y: pouch.y, z: pouch.z }, true)
+    ball.currPos.copy(pouch)
+    ball.prevPos.copy(pouch)
+    this.fireBall(aim)
+    this.applyModeToControls()
+    this.markActive()
+    this.notifyPuzzle()
+    return true
+  }
+
+  /** Set a body's velocities (null keeps one as it is) and wake it. */
+  debugSetVelocity(id: number, lin: [number, number, number] | null, ang: [number, number, number] | null): boolean {
+    const body = this.alive.find((o) => o.id === id)?.body
+    if (!body) return false
+    if (lin) body.setLinvel({ x: lin[0], y: lin[1], z: lin[2] }, true)
+    if (ang) body.setAngvel({ x: ang[0], y: ang[1], z: ang[2] }, true)
+    body.wakeUp()
+    return true
+  }
+
+  /** Run the simulation synchronously for `seconds` of sim time (fast-forward for tests). */
+  debugAdvance(seconds: number): number {
+    const n = Math.max(0, Math.round(seconds / FIXED_DT))
+    for (let i = 0; i < n; i++) this.stepPhysics()
+    this.markActive()
+    return this.simTime
+  }
+
+  /**
+   * Where the target block appears on screen and how much of it the camera can
+   * see: rays from the camera to its centre and 9 points on its surface, blocked
+   * by the scenery or any other body (the arena's glass is ignored).
+   */
+  debugTargetVisibility() {
+    const t = this.puzzle?.target
+    if (!t) return null
+    // Sync the instance matrices first: right after a rebuild (before the next frame)
+    // they still hold the previous layout, and the rays would hit stale boxes.
+    this.updateVisuals(1, 0, performance.now() / 1000)
+    this.camera.updateMatrixWorld()
+    const rect = this.canvas.getBoundingClientRect()
+    const toScreen = (v: THREE.Vector3) => {
+      const q = v.clone().project(this.camera)
+      return [rect.left + ((q.x + 1) / 2) * rect.width, rect.top + ((1 - q.y) / 2) * rect.height]
+    }
+    const blockers: THREE.Object3D[] = [...this.puzzleFx.sceneryMeshes]
+    for (const type of FORM_TYPES) {
+      const mesh = this.meshes[type]
+      if (!mesh.visible || mesh.count === 0) continue
+      mesh.computeBoundingSphere()
+      blockers.push(mesh)
+    }
+    const d = t.form.d
+    const offsets: [number, number, number][] = [[0, 0, 0], [0, 0.95, 0]]
+    for (const x of [-0.8, 0.8]) for (const y of [-0.8, 0.8]) for (const z of [-0.8, 0.8]) offsets.push([x, y, z])
+    const cam = this.camera.position
+    const ray = new THREE.Raycaster()
+    const points = offsets.map(([x, y, z]) => {
+      const w = new THREE.Vector3(x * d.x, y * d.y, z * d.z).applyQuaternion(t.currQuat).add(t.currPos)
+      const dir = w.clone().sub(cam)
+      const dist = dir.length()
+      ray.set(cam, dir.divideScalar(dist))
+      ray.far = dist - 0.02
+      const hits = ray.intersectObjects(blockers, false)
+      const blocked = hits.some((h) => {
+        if (h.instanceId === undefined) return true
+        const type = FORM_TYPES.find((ft) => this.meshes[ft] === h.object)
+        return !type || this.visuals[type][h.instanceId] !== t
+      })
+      return { screen: toScreen(w), visible: !blocked }
+    })
+    const xs = points.map((q) => q.screen[0])
+    const ys = points.map((q) => q.screen[1])
+    return {
+      screen: toScreen(t.currPos),
+      bounds: { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) },
+      visibleFraction: points.filter((q) => q.visible).length / points.length,
+      points,
+    }
   }
 
   debugSnapshot() {
@@ -1449,6 +1912,31 @@ export class PhysicsEngine {
             ballState: this.puzzle.ballState,
             aiming: this.launch !== null,
             trajectoryPoints: this.puzzleFx.trajectoryCount,
+            level: this.puzzle.levelIndex,
+            levelId: this.puzzle.level.id,
+            levelData: JSON.parse(JSON.stringify(this.puzzle.level)) as PuzzleLevel,
+            result: this.puzzle.result,
+            launchedAt: this.puzzle.launchedAt,
+            sinceLaunch: this.puzzle.launchedAt === null ? null : this.simTime - this.puzzle.launchedAt,
+            winBelow: this.puzzle.winBelow,
+            anchor: this.puzzle.anchor.toArray(),
+            markerVisible: this.puzzleFx.marker.visible,
+            target: this.puzzle.target
+              ? {
+                  id: this.puzzle.target.id,
+                  pos: this.puzzle.target.currPos.toArray(),
+                  screen: toScreen(this.puzzle.target.currPos),
+                  settled: this.isSettled(this.puzzle.target),
+                }
+              : null,
+            aim: (() => {
+              const a = this.launch ? this.launchAim(this.launch.pouch) : null
+              return a
+                ? { power: a.power, pitchDeg: THREE.MathUtils.radToDeg(a.pitch), yawDeg: THREE.MathUtils.radToDeg(a.yaw), speed: a.speed }
+                : null
+            })(),
+            lastLaunch: this.lastLaunch,
+            results: this.puzzleResults.map((r) => ({ ...r })),
             ball: this.puzzle.ball
               ? {
                   id: this.puzzle.ball.id,
@@ -1524,6 +2012,7 @@ export class PhysicsEngine {
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost)
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored)
     this.controls.removeEventListener('change', this.onControlsChange)
+    this.controls.removeEventListener('start', this.onControlsStart)
     this.controls.dispose()
     for (const g of this.geometries) g.dispose()
     for (const m of this.materials) m.dispose()
@@ -1856,14 +2345,14 @@ export class PhysicsEngine {
   }
 
   private queueFracture(obj: PhysObject): void {
-    if (obj.pendingFracture || obj.isDebris || obj.isNitro || !obj.body) return
+    if (obj.pendingFracture || obj.isDebris || obj.isNitro || obj.unbreakable || !obj.body) return
     obj.pendingFracture = true
     this.fractureQueue.push(obj)
   }
 
   /** Shatter into 4–6 debris shards that share the parent's mass and momentum. */
   private fracture(obj: PhysObject): void {
-    if (!obj.body || obj.dieT !== null || obj.isDebris) return
+    if (!obj.body || obj.dieT !== null || obj.isDebris || obj.unbreakable) return
     const parent = this.readBodyState(obj)
     const layout = fractureLayout(obj.form)
     const totalVolume = layout.reduce((s, c) => s + c.volume, 0)
@@ -2280,6 +2769,7 @@ export class PhysicsEngine {
       this.nitroMaterial.update(time, this.detonations.length > 0)
       fx = true
     }
+    if (this.markedTarget()) fx = true // the marker bobs
     this.laser.update(now, dt)
 
     if (this.needsRender || this.animating || this.hasMotion || this.drag || this.launch || fx) {
@@ -2326,7 +2816,7 @@ export class PhysicsEngine {
     // returns to the cradle) through the solver, never by moving the mesh.
     const ball = this.puzzle?.ball
     if (ball?.body && this.puzzle && this.puzzle.ballState !== 'flying') {
-      const target = this.launch ? this.launch.pouch : PUZZLE.anchor
+      const target = this.launch ? this.launch.pouch : this.puzzle.anchor
       _v1.subVectors(target, ball.currPos)
       const maxStep = DRAG_MAX_SPEED * FIXED_DT
       if (_v1.lengthSq() > maxStep * maxStep) _v1.setLength(maxStep)
@@ -2506,6 +2996,9 @@ export class PhysicsEngine {
       }
     }
 
+    // 9. Puzzle: decide the shot (once).
+    if (this.puzzle) this.evaluatePuzzle()
+
     this.hasMotion = anyAwake
     if (anyAwake) {
       this.needsRender = true
@@ -2589,6 +3082,10 @@ export class PhysicsEngine {
       _v1.lerpVectors(ball.prevPos, ball.currPos, alpha)
       this.puzzleFx.updateBands(_v1)
     }
+    // The target marker floats above the target until the shot is decided.
+    const target = this.markedTarget()
+    if (target) _v1.lerpVectors(target.prevPos, target.currPos, alpha)
+    this.puzzleFx.setTarget(target ? _v1 : null, time)
 
     // Drag tether follows the interpolated body.
     if (this.drag) {
@@ -2831,7 +3328,7 @@ export class PhysicsEngine {
       const p = this.puzzle
       if (p.shots > 0 && p.ballState === 'ready' && this.hitsBall(e.clientX, e.clientY)) {
         this.claimPointer(e)
-        this.launch = { pointerId: e.pointerId, pouch: PUZZLE.anchor.clone() }
+        this.launch = { pointerId: e.pointerId, pouch: p.anchor.clone() }
         p.ballState = 'aiming'
         p.ball?.body?.wakeUp()
         this.updateLaunch(e.clientX, e.clientY)
@@ -3013,6 +3510,10 @@ export class PhysicsEngine {
 
   private onControlsChange = (): void => {
     this.needsRender = true
+  }
+
+  private onControlsStart = (): void => {
+    this.cameraAtDefault = false
   }
 
   // =====================================================================

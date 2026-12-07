@@ -4,7 +4,7 @@ A mobile-first, offline-ready 3D rigid-body sandbox tuned for Android phones. Sp
 
 You can also shake the phone (or press Tremor) for an earthquake, freeze time and orbit around the moment, save a scene and reload it later, and take a snapshot. Every sound is synthesised live, and four colour themes restyle the whole arena.
 
-**Puzzle mode** (foundation) swaps the sandbox for a test range: a 3-block stack on a pedestal and a slingshot with one heavy ball. Pull it back, aim along the dashed arc, and let go. Your sandbox is kept in memory and comes back exactly as it was when you exit. Levels, win/loss and progression come in a later pass.
+**Puzzle mode** swaps the sandbox for three slingshot levels: one heavy ball, one shot, and a red target block to knock off its pedestal. Pull the ball back, aim along the dashed arc, and let go. Clearing a level unlocks the next, and your progress is remembered. Your sandbox is kept in memory and comes back exactly as it was when you exit.
 
 **Stack:** React 19 · Tailwind CSS 4 · Lucide icons · Three.js · [Rapier](https://rapier.rs) (`@dimforge/rapier3d-compat`, WASM) · Vite + `vite-plugin-pwa`
 
@@ -23,7 +23,7 @@ To try it on an Android phone, open the dev server's network URL in Chrome. For 
 | --- | --- |
 | **Boot** | `await RAPIER.init()` runs behind a loading spinner, and the simulation only mounts once the WASM runtime and the 3D bundle are both ready. A WebGL check and a retry path cover failures. |
 | **Arena** | 8 × 8 × 8 m glass box: lit floor with an anti-aliased glowing grid, fresnel glass walls and ceiling (the ceiling contains inverted gravity), a glowing edge frame, and one shadow-casting directional light. |
-| **HUD** | One row that never wraps, even at 360 px or on a short landscape screen. On the left, a compact `FPS • count/150` badge, plus a debris count and a recycle icon at the cap. On the right, 32 px **Mute**, **Freeze** and **Clear** buttons, each with a 44 px touch area. In Puzzle mode the same row shows **SHOTS 1/1** with **Mute**, **Reset** and **Exit**. |
+| **HUD** | One row that never wraps, even at 360 px or on a short landscape screen. On the left, a compact `FPS • count/150` badge, plus a debris count and a recycle icon at the cap. On the right, 32 px **Mute**, **Freeze** and **Clear** buttons, each with a 44 px touch area. In Puzzle mode the same row shows the level chip (**L1 TOPPLE ⌄**, which opens the level select), the shot counter (**1/1**, labelled *Shots* on wider screens) and **Mute**, **Reset** and **Exit**. |
 | **Control deck** | Two thumb-height rows at the bottom. The top row picks the touch tool (**Grab · Camera · Slice**) and opens the **Forces**, **World** (Environment) and **Tools** drawers. The bottom row starts with the **Sandbox / Puzzle** switch, followed by the spawner (**Cube · Sphere · Cylinder · Nitro**): tap for one, hold to keep spawning. It fits a 360 px screen without overlap, and collapses to a single strip on short landscape screens. In Puzzle mode the deck is a single row: the switch, an instruction, and the **World** and **Tools** drawers. |
 | **Touch tools** | *Grab*: one finger grabs, drags and flings bodies. *Camera*: one finger orbits. *Slice*: one finger draws a laser. Two-finger pinch zooms in every tool. |
 | **Shattering** | A hard enough impact (a ~6 m drop, a hard throw, or a nearby blast) shatters a shape into 4–6 faceted debris shards. Toggle it with **Destructible** in the Forces drawer. |
@@ -37,10 +37,10 @@ To try it on an Android phone, open the dev server's network URL in Chrome. For 
 | **Freeze** | Stops `world.step()` while rendering continues: orbit, pinch and two-finger pan around the paused moment. Sounds and the singularity drone cut out immediately. |
 | **Save / load** | Three `localStorage` slots. Debris is never saved; sliced halves keep their cut shape. A loaded scene comes back frozen with zero velocity, and bodies that were at rest come back asleep. |
 | **Snapshot** | Renders a clean full-frame image, encodes it as PNG, and opens a preview with **Download** (and **Share** where the browser supports sharing files). |
-| **Haptics** | `navigator.vibrate`: 10 ms spawn tick; 15 ms grab and slice taps; 30 ms fling; 25 ms slingshot launch; 20 ms collision rumble (at most once every 120 ms); `[40, 30, 80]` per explosion (at most once every 200 ms); the tremor pattern. It no-ops where unsupported and can be toggled in Tools. |
+| **Haptics** | `navigator.vibrate`: 10 ms spawn tick; 15 ms grab and slice taps; 30 ms fling; 25 ms slingshot launch; 40 ms puzzle victory; 20 ms collision rumble (at most once every 120 ms); `[40, 30, 80]` per explosion (at most once every 200 ms); the tremor pattern. It no-ops where unsupported and can be toggled in Tools. |
 | **Offline** | A Workbox service worker precaches everything (about 5 MB, mostly Rapier's inlined WASM). Updates prompt instead of auto-reloading, so a running simulation is never wiped. |
-| **Puzzle mode** | A test range for the coming puzzle levels:<br>• a fixed pedestal with 3 stacked blocks that start asleep and can't break until the first shot<br>• a heavy ball (4 kg) in a slingshot on a launch pad<br>Touch the ball and drag back: it moves on a fixed aim plane through the launch point, the rubber bands stretch, camera orbit is off, and a dashed arc previews the flight. Let go to fire, with a twang and a 25 ms buzz. You get one shot (**1/1 → 0/1**); further drags just orbit the camera. **Reset** rebuilds the stack and reloads the shot. Spawning, slicing, singularities, Tremor, Freeze, Clear All and Save/Load are off; theme, Mute, Snapshot and camera orbit still work. |
-| **Persistence** | Gravity, sliders, touch tool, theme, Mute, and the Destructible and Haptics toggles are remembered in `localStorage`, alongside the save slots. If storage is unavailable the app still works, with in-memory settings. |
+| **Puzzle mode** | Three levels, each a fixed pedestal with blocks that start asleep and can't break until the first shot, a red target block marked by a bobbing chevron, and a heavy ball (4 kg) in a slingshot:<br>• **L1 Topple**: a 4-block tower; knock the red top block off.<br>• **L2 Shielded**: the target sits at the back, behind a low wall. Lob the ball over it.<br>• **L3 Chain**: a heavy stack guards the target. Hit the Nitro block beside it, or hit the stack hard.<br>Touch the ball and drag back: it moves on a fixed aim plane through the launch point, the rubber bands stretch, camera orbit is off, and a dashed arc previews the flight. A longer pull is both stronger and steeper (25° → 70°), and sideways aims the shot. Let go to fire, with a twang and a 25 ms buzz. You get one shot (**1/1 → 0/1**); further drags just orbit the camera.<br>**Victory** comes the moment the target drops below the pedestal top; **Defeat** once everything has settled. A compact card offers **Retry**, **Next** and **Levels**, and the camera can still orbit behind it. **Reset** rebuilds the level and reloads the shot. Spawning, slicing, singularities, Tremor, Freeze, Clear All and Save/Load are off; theme, Mute, Snapshot and camera orbit still work. |
+| **Persistence** | Gravity, sliders, touch tool, theme, Mute, and the Destructible and Haptics toggles are remembered in `localStorage`, alongside the save slots. Puzzle progress (cleared levels and the last level played) has its own key, `pp.puzzle.progress`, separate from the save slots. If storage is unavailable the app still works, with in-memory settings. |
 
 ## How the key safeguards work
 
@@ -130,6 +130,16 @@ All physics and rendering live in `src/engine/PhysicsEngine.ts`, outside React. 
 - **Bodies created asleep.** A body inserted asleep has no contacts yet. When Rapier woke the stack a step later, the blocks free-fell a few centimetres into each other, and the soft contacts took about a second to push them back out. Bodies that should start asleep (the puzzle stack, and resting bodies restored from a save or the stash) are now created awake and put to sleep right after their first step, when their contacts exist.
 - **Reset view.** Resetting the camera now drops any leftover orbit momentum, so the view no longer drifts for a few frames after a reset.
 
+## Pass 3B-B: Puzzle levels, win/loss and progression
+
+- **Levels as data.** `src/engine/levels.ts` describes each level as a pedestal box, optional walls, a block list (`block`, `target` or `nitro`, with an optional size and density) and the ball start. The engine builds the fixed scenery colliders, the blocks and the ball from that data, and Reset or a level change rebuilds it. Blocks start asleep, and every block (the target included) is unbreakable until the first shot. The target also stays unbreakable after it, so it can't shatter into debris and dodge the win check.
+- **The three levels.** In *Topple* the pedestal is 1.2× the block width, so the red top block clears its edge when knocked. In *Shielded* the target sits 5 cm from the back edge, behind a front wall 0.5 m tall (the target top is at 0.6 m), so a flat shot hits the wall; a lob lands with forward speed and shoves it off. At full power the ball clears the wall by about 3 m. In *Chain* three dense slabs (density 7 against 2 for the other blocks) stand between the slingshot and the target, which sits by the back edge. A Nitro block sits in front and to the side of the target, so its blast pushes the target out over the back edge; a strong direct hit on the stack also shoves the target off.
+- **Aim.** Pull length sets the power, and the pitch and speed both follow it (25° → 70°, up to 11 m/s), so pulling further down on the aim plane lobs higher. Sideways sets the yaw (±40°). The ball's start was moved forward so a full pull isn't clamped by the front glass.
+- **Win and loss.** The check runs every physics step after the shot. **Victory** is immediate once the target's centre drops more than half a block height (0.3 m) below the pedestal top. **Defeat** is evaluated from 6 s after launch, once every body has settled (asleep or nearly still, with no Nitro or fracture pending). While anything is still moving it waits, up to 10 s, and then decides on whatever the state is. Each shot is decided once, and Reset, Exit and changing level drop the pending check, so nothing from an old shot can land later.
+- **Result card.** A compact card centred between the HUD and the deck, with *Victory* (a rising chime and a 40 ms buzz) or *Defeat* (a low falling tone). Its buttons are **Retry**, **Next** (after a win, when there is a next level) and **Levels**. Only the card itself takes touches, so the camera can still orbit around it.
+- **Progression.** The level chip in the Puzzle HUD opens a level sheet with L1–L3 marked *Locked*, *Unlocked* or *Cleared*. L1 is always unlocked, and clearing a level unlocks the next. Locked cards are disabled, and the level switch checks progress again, so a locked level can't be opened. Puzzle mode reopens on the last level played.
+- **Framing.** On entry and on every level change, the camera fits the level's pedestal, walls, blocks and ball into the band between the HUD and the deck, so the target is clearly visible at 360×740 and 740×360.
+
 Physics character per shape lives in `src/engine/constants.ts`:
 
 - **Cube:** heaviest and most damped, so it settles and stacks well.
@@ -171,14 +181,17 @@ src/
     nitro.ts              canvas-drawn hazard texture + pulsing emissive core
     audio.ts              procedural Web Audio: voices, LRU polyphony, compressor, drones, stub mode
     themes.ts             the four colour themes and the spawn colour cycle
-    puzzle.ts             Puzzle mode constants, trajectory prediction, pedestal / slingshot / aim-arc visuals
+    puzzle.ts             Puzzle mode constants, aim mapping, trajectory prediction, scenery /
+                          slingshot / aim-arc / target-marker visuals
+    levels.ts             the three puzzle levels as data
     constants.ts          arena, caps, thresholds and tuning for every system
     materials.ts          shader patches: neon shapes, grid floor, fresnel glass
     haptics.ts            navigator.vibrate wrapper: ticks, rate-limited rumble, throttled blasts
     palette.ts            golden-angle neon colour assignment
+  puzzleProgress.ts       cleared levels and the last level played, in localStorage
   components/             Hud, PuzzleHud, ControlDeck (with the Sandbox / Puzzle switch),
-                          SettingsDrawer (Forces / Environment / Tools), PhotoModal, TapButton,
-                          LoadingScreen, PwaPrompt
+                          SettingsDrawer (Forces / Environment / Tools), ResultCard, LevelSheet,
+                          PhotoModal, TapButton, LoadingScreen, PwaPrompt
 scripts/
   touch-test.cjs          end-to-end Android touch test (Playwright)
   generate-icons.mjs      renders public/favicon.svg into the PWA PNG icons
@@ -188,7 +201,7 @@ scripts/
 
 `npm run test:touch` drives the dev server in an emulated Pixel 7 using real touch events over the Chrome DevTools Protocol. Start `npm run dev` first. It needs Playwright with Chromium available to Node (`npm i -D playwright && npx playwright install chromium` if you don't have it).
 
-The script checks 148 behaviours.
+The script checks 196 behaviours.
 
 **Phase 1**
 
@@ -253,6 +266,18 @@ The script checks 148 behaviours.
 - **Locks:** the spawner, Grab/Slice, Forces, Clear All and Freeze are hidden; Save/Load are disabled and inert, and the Forces tab is gone; the sliders are disabled; the engine refuses spawn, Clear All, a singularity, Tremor (button and a 30 m/s² shake), freeze and load; setting changes go to the stash; a swipe across the stack in slice mode only orbits. Theme, Mute, Snapshot and camera orbit still work.
 - **Launcher:** touching the ball starts aiming with orbit disabled; the drag pulls it back on the aim plane and shows the arc; the hint updates; release fires it toward the stack, with the counter going 1/1 → 0/1, one launch sound and the 25 ms haptic; the shot reaches the stack; further drags are ignored. **Reset** rebuilds the stack asleep at its start positions and reloads the shot, and a tiny pull cancels without firing.
 - **Layout:** the puzzle HUD and the one-row deck fit at 360×740 and 740×360, with the full 150-body sandbox stashed, and exiting restores every stashed body.
+
+**Pass 3B-B: Puzzle levels, win/loss and progression**
+
+These run in their own browser context, so stored progress survives a reload.
+
+- **Levels:** each level is built from its data with every block asleep: L1's 4-block tower with the red target on top and a pedestal about 1.2× the block width; L2's target by the back edge behind a front wall a little shorter than it; L3's Nitro on the far side of the target from its nearest edge, behind a stack more than 3× as dense as a normal block. The target is in view from the default camera on all three levels, inside the band between the HUD and the deck, at 360×740 and 740×360. The L3 Nitro can't go off before the first shot.
+- **Scripted shots:** every level has a winning shot and a weak shot that loses: L1 a direct hit on the red block; L2 a lob over the wall; L3 both through the Nitro (the blast comes before the win) and through a strong direct hit on the stack (no Nitro). On L2, a longer pull raises the pitch, and the max-power lob clears the wall by more than 0.5 m. A real touch drag in the 3B-A section also wins L1.
+- **Evaluation timing:** the win is decided on the very physics step the target crosses the line. A loss is never decided before 6 s, and a weak shot that has already settled is decided right at 6 s. A target kept spinning past 6 s extends the check until it stops; one that never stops is decided at exactly 10 s. Each shot gets one result, one cue and one card, even 10 s later. Reset during a weak shot or mid-flight before a win, and Exit during a shot, cancel the check: no result, no sound and no card.
+- **Result cards:** *Victory* plays the chime and the 40 ms buzz, and offers Retry, Next and Levels. *Defeat* plays the low tone with no buzz, and offers Retry and Levels. The last level has no Next. Next opens the next level, and Retry reloads the shot. At 360×740 and 740×360 the card is centred between the HUD and the deck, is at most 170 px tall, keeps its buttons on one row with nothing clipped, and the camera still orbits when you swipe beside it.
+- **Progression:** a fresh start shows L1 unlocked and L2/L3 locked, and tapping a locked card does nothing. Clearing a level unlocks the next and is stored under its own key, not in the save slots. After a reload, Puzzle mode resumes on the last level, with the cleared and unlocked states intact. The level sheet fits between the HUD and the deck at both sizes, with three cards on one row.
+- **Sandbox restore:** after a round of shots, Reset and level changes, Exit brings back the same sandbox shapes and the exact camera view.
+- **Fixed flake:** *resting bodies fall asleep* now drops its three shapes at fixed spots instead of random ones, and allows 20 s to fall asleep.
 
 Strokes that must be fast carry explicit event timestamps. Headless SwiftShader can stall a DevTools touch call for a whole slow frame, which would otherwise make a flick look like "move, pause, lift".
 
