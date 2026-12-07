@@ -450,17 +450,25 @@ let crashState = null
   const centre = s.singularity.pos
   const meanDist = (x) => x.bodies.reduce((acc, b) => acc + Math.hypot(b.pos[0] - centre[0], b.pos[1] - centre[1], b.pos[2] - centre[2]), 0) / Math.max(1, x.bodies.length)
   const d0 = meanDist(s)
+  const bhT0 = s.simTime
   let maxSeen = 0
   let allInside = true
-  for (let i = 0; i < 16; i++) {
+  let dMin = d0
+  // 4 s of simulation time (a slow frame caps its substeps, so wall-clock time can run
+  // ahead). The bodies plunge in within ~1.2 s (mean distance ~1 m), then swirl around the
+  // core, their mean distance wandering slowly (~1.2–2 m): so check that the pull brings them
+  // in, and that the swirl still holds them at the end, rather than one moment of the swirl.
+  for (let i = 0; i < 40; i++) {
     await sleep(250)
     const x = await snap()
     for (const b of x.bodies) maxSeen = Math.max(maxSeen, Math.hypot(...b.vel))
     allInside = allInside && x.bodies.every(inArena)
+    dMin = Math.min(dMin, meanDist(x))
+    if (x.simTime - bhT0 >= 4) break
   }
   s = await snap()
   const d1 = meanDist(s)
-  check('black hole: pulls bodies toward its centre', d1 < d0 * 0.6, `mean distance ${d0.toFixed(2)} → ${d1.toFixed(2)} m`)
+  check('black hole: pulls bodies toward its centre (and the swirl holds them)', dMin < d0 * 0.6 && d1 < d0 * 0.75, `mean distance ${d0.toFixed(2)} → ${dMin.toFixed(2)} at the closest → ${d1.toFixed(2)} m after ${(s.simTime - bhT0).toFixed(1)} s sim`)
   check('black hole: no body exceeds the 12 m/s escape clamp', maxSeen <= 12.05 && s.fieldMaxSpeed <= 12.0001, `max sampled ${maxSeen.toFixed(2)} m/s, engine max ${s.fieldMaxSpeed.toFixed(2)}`)
   check('black hole: everything stays inside the arena', allInside)
   await page.screenshot({ path: path.join(OUT, '24-black-hole.png') })
@@ -2428,10 +2436,16 @@ let crashState = null
       e.debugDetonate(n)
       const t0 = e.simTime
       const found = () => e.debugSnapshot().fire.crumbles.find((c) => c.id === w)
-      while (!found() && e.simTime - t0 < 1) e.debugAdvance(1 / 60)
+      let steps = 0
+      while (!found() && e.simTime - t0 < 1) {
+        e.debugAdvance(1 / 60)
+        steps++
+      }
       const c = found()
       const s = e.debugSnapshot()
-      return { lit, reason: c?.reason, shards: (c?.embers ?? []).map((k) => s.bodies.find((b) => b.id === k)).map((b) => b && [b.isEmber, b.isDebris, b.flammable, b.temp]), burning: s.fire.burning, burnOuts: s.fire.burnOuts.length }
+      // The heat counter resets to 0 on a heat tick: did one run in the shatter's own step?
+      const tick = steps > 0 && s.heat.counter === 0
+      return { lit, reason: c?.reason, tick, shards: (c?.embers ?? []).map((k) => s.bodies.find((b) => b.id === k)).map((b) => b && [b.isEmber, b.isDebris, b.flammable, b.temp]), burning: s.fire.burning, burnOuts: s.fire.burnOuts.length }
     })
     await fresh()
     const e6f = await ev(() => {
@@ -2444,12 +2458,19 @@ let crashState = null
       e.debugSetVelocity(w, [0, -16, 0], null)
       const t0 = e.simTime
       const found = () => e.debugSnapshot().fire.crumbles.find((c) => c.id === w)
-      while (!found() && e.simTime - t0 < 1.5) e.debugAdvance(1 / 60)
+      let steps = 0
+      while (!found() && e.simTime - t0 < 1.5) {
+        e.debugAdvance(1 / 60)
+        steps++
+      }
       const c = found()
       const s = e.debugSnapshot()
-      return { lit, reason: c?.reason, shards: (c?.embers ?? []).map((k) => s.bodies.find((b) => b.id === k)).map((b) => b && [b.isEmber, b.isDebris, b.flammable, b.temp]), burning: s.fire.burning }
+      const tick = steps > 0 && s.heat.counter === 0
+      return { lit, reason: c?.reason, tick, shards: (c?.embers ?? []).map((k) => s.bodies.find((b) => b.id === k)).map((b) => b && [b.isEmber, b.isDebris, b.flammable, b.temp]), burning: s.fire.burning }
     })
-    const embersOk = (r) => r.lit === 'ignited' && r.reason === 'shatter' && r.shards.length >= 2 && r.shards.every((b) => b && b[0] && b[1] && !b[2] && b[3] >= 0.999) && r.burning === 0
+    // Embers are born at T = 1. When the shatter's step also ran a heat tick (1 step in 6),
+    // they have already cooled once by then: 0.3 /s × 0.1 s = 0.03.
+    const embersOk = (r) => r.lit === 'ignited' && r.reason === 'shatter' && r.shards.length >= 2 && r.shards.every((b) => b && b[0] && b[1] && !b[2] && b[3] >= (r.tick ? 0.969 : 0.999)) && r.burning === 0
     check('fire 6: burning wood shattered by a Nitro blast breaks into embers', embersOk(e6n) && e6n.burnOuts === 0, JSON.stringify(e6n))
     check('fire 6: burning wood shattered by a flick into the floor breaks into embers', embersOk(e6f), JSON.stringify(e6f))
     // ---- 4A-2b test 1: sliced burning wood — both halves carry on the burn (replaces 4A-2a's charred halves) ----
@@ -2821,9 +2842,10 @@ let crashState = null
       const s = e.debugSnapshot()
       const at = (id) => s.bodies.find((b) => b.id === id)
       return {
-        wood: at(row.wood).burning,
-        temps: ['metal', 'ice', 'standard'].map((k) => [k, +at(row[k]).temp.toFixed(2), at(row[k]).pin]),
-        charred: at(row.charred).burning,
+        wood: !!at(row.wood)?.burning,
+        // (Torch-heated ice can melt away during the taps: report it as gone.)
+        temps: ['metal', 'ice', 'standard'].map((k) => [k, at(row[k]) ? +at(row[k]).temp.toFixed(2) : 'gone', at(row[k])?.pin ?? null]),
+        charred: !!at(row.charred)?.burning,
         dragging: s.dragging,
         camera: s.camera,
         controls: s.controlsEnabled,
@@ -3077,13 +3099,21 @@ let crashState = null
     const e17 = await ev(() => {
       const e = window.__playground
       e.setDestructible(false)
-      const kinds = ['cube', 'sphere', 'cylinder']
+      // Columns of cubes, five high: they settle and sleep within a couple of seconds. (Mixed
+      // stacks are not stable: a sphere column can balance for seconds and then topple, and a
+      // body falling from the top once shatters are back on breaks too, leaving no fragments
+      // at the cap, which would spoil the count.)
       let wood = -1
       for (let i = 0; i < 150; i++) {
-        const id = e.debugSpawnAt(kinds[i % 3], ((i % 6) - 2.5) * 1.0, 0.6 + Math.floor(i / 30) * 1.0, ((Math.floor(i / 6) % 5) - 2) * 1.0, 0, i === 0 ? 'wood' : 'standard')
+        const id = e.debugSpawnAt('cube', ((i % 6) - 2.5) * 1.0, 0.6 + Math.floor(i / 30) * 1.0, ((Math.floor(i / 6) % 5) - 2) * 1.0, 0, i === 0 ? 'wood' : 'standard')
         if (i === 0) wood = id
       }
-      e.debugAdvance(2)
+      let settle = 0
+      let vmax = Infinity
+      do {
+        e.debugAdvance(1)
+        vmax = Math.max(0, ...e.debugSnapshot().bodies.map((b) => Math.hypot(...b.vel)))
+      } while (++settle < 10 && (settle < 2 || e.debugSnapshot().bodies.some((b) => !b.sleeping)))
       e.setDestructible(true)
       e.debugBlockRecycling(true) // every slot held: the shatter cap yields no fragments
       const n0 = e.debugSnapshot().bodies.length
@@ -3094,7 +3124,7 @@ let crashState = null
       const s = e.debugSnapshot()
       e.debugBlockRecycling(false)
       const c = s.fire.crumbles.find((x) => x.id === wood)
-      return { n0, n: s.bodies.length, crumble: c && { reason: c.reason, embers: c.embers.length }, gone: !s.bodies.some((b) => b.id === wood), burning: s.fire.burning, embers: s.fire.embers, debris: s.bodies.filter((b) => b.isDebris).length }
+      return { n0, settled: [settle, +vmax.toFixed(2)], n: s.bodies.length, crumble: c && { reason: c.reason, embers: c.embers.length }, gone: !s.bodies.some((b) => b.id === wood), burning: s.fire.burning, embers: s.fire.embers, debris: s.bodies.filter((b) => b.isDebris).length }
     })
     check(
       'fire 17: a burn-out crumble at the 150-body cap that gets zero fragments removes the body',

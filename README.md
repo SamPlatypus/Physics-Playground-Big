@@ -279,11 +279,11 @@ Physics cost was measured by stepping the real engine with rendering paused, on 
 | 8-block Nitro chain through 100 breakables | 1.1 / 1.8 / 2.9 ms |
 | One heat tick: 150 bodies, all hot, 160–190 touching pairs | 0.04–0.07 / 0.1–0.2 / 0.3 ms |
 | A 40-block wood pile burning out (about 35 blocks burn, up to ~130 bodies with embers), 60 s | 0.15–0.25 / 1.3–2.3 / 2.5–4.5 ms |
-| The same pile with fire particles (the pool at its 200 cap) | 0.21–0.24 / 3.1–3.3 / 3.5–5.4 ms |
+| The same pile with fire particles (the pool at its 200 cap) | 0.20–0.24 / 2.2–3.3 / 2.6–5.4 ms |
 
 A heat tick runs once every 6 physics steps, so it adds well under 0.01 ms per step on average. Walking Rapier's contact manifolds directly cost about 0.35 ms per tick, with garbage-collection spikes from the WASM wrappers; the event-driven contact sets replaced that.
 
-Fire particles are a single draw call. With the pool full during the pile test, they add about 0.2 ms of main-thread time per frame; the buffer upload is 0.1 ms or less. On the CPU rasteriser of the headless test browser, a whole frame took 26.8 ms with them against 25.4 ms without (×1.07). That only bounds the cost: on a phone's GPU, 200 small blended quads are a tiny fraction of a frame.
+Fire particles are a single draw call. With the pool full during the pile test, they add 0.2 ms or less of main-thread time per frame (0.0–0.2 ms across runs); the buffer upload is 0.1 ms or less. On the CPU rasteriser of the headless test browser, a whole frame took 25.9–26.8 ms with them against 25.1–25.7 ms without (×0.97–1.07, within run-to-run noise). That only bounds the cost: on a phone's GPU, 200 small blended quads are a tiny fraction of a frame.
 
 Other measures:
 
@@ -399,7 +399,7 @@ The script checks 301 behaviours.
 **Singularities**
 
 - choosing one arms placement, and a tap places exactly one
-- the black hole pulls bodies in without any body exceeding the 12 m/s clamp
+- the black hole pulls bodies in (within 4 s of simulation their mean distance falls below 60% of the start, and the swirl still holds them under 75% at the end) without any body exceeding the 12 m/s clamp
 - the core can be dragged
 - switching to Repulsor replaces it and flings bodies outward
 - tapping the core dismisses it
@@ -488,7 +488,7 @@ Like the heat checks, these step the engine with `debugAdvance()` inside a singl
 - **3. No debris fires:** embers touching other embers and impact shards (contacts confirmed) never build exposure or burn.
 - **4. Ember lifecycle:** over 1 s alone, an ember's T falls by exactly e^−0.3 and an impact shard's by e^−0.05; ember glow is 0.6 × T. In Zero-G, where embers never rest, none outlives the 12 s debris cap.
 - **5. Impact shards:** cold wood slammed into the floor breaks into plain shards: debris, not embers, never flammable, uncharred. A Torch tap on each does nothing. Pinned at T = 1 for 10 s and thrown back at a metal block held at T = 1 every second (in Zero-G, so they stay alive), none ever builds exposure or burns.
-- **6. Breaking a fire:** burning wood caught in a Nitro blast, or flicked into the floor, breaks into embers.
+- **6. Breaking a fire:** burning wood caught in a Nitro blast, or flicked into the floor, breaks into embers at T = 1 (one heat tick cooler if the shatter's own physics step also ran a heat tick).
 - **Slicing a fire (4A-2b test 1, replacing 4A-2a's charred-halves check):**
   - Halves of a block cut 2 s into its burn are both burning, pinned, not embers or debris, with the parent's burn count and char.
   - Both burn out on the very tick the parent would have, char (Destructible off), make no embers and can't be relit.
@@ -515,7 +515,7 @@ Like the heat checks, these step the engine with `debugAdvance()` inside a singl
 - **14. Exposure gaps:** a hot metal block is lifted off and put back. After a 2-tick gap the timer resumes, so 5 + 5 ticks light the wood. After a 3-tick gap it has reset, and 10 more are needed.
 - **15. Deferral:** with 24 burning, a block touching hot metal is ready at 1 s. It waits, retried on 45 ticks, and catches on the very tick the first fire burns out, which puts the count straight back to 24.
 - **16. Sleeping wood:** lighting a sleeping stack wakes nothing. The fire spreads through it while it sleeps, and the next to metal heats, until the burn-out crumble wakes the neighbours.
-- **17. Zero fragments:** at 150 bodies with recycling blocked, a burn-out crumble gets no fragments and the block is removed (149 left, no embers).
+- **17. Zero fragments:** at 150 bodies (five-high columns of cubes, asleep before shattering is switched back on) with recycling blocked, a burn-out crumble gets no fragments and the block is removed (149 left, no embers).
 - **18. Freeze and Clear:**
   - Freeze holds burn ticks, exposure ticks and ember temperatures through 1 s of real time and forced stepping.
   - They all resume on unfreeze.
@@ -556,5 +556,7 @@ Test 1 (sliced burning wood) is listed with the 4A-2a slice checks above. Partic
 - **13** is the rest of the suite: every 4A-2a fire check and the Puzzle checks still pass unchanged.
 
 Strokes that must be fast carry explicit event timestamps. Headless SwiftShader can stall a DevTools touch call for a whole slow frame, which would otherwise make a flick look like "move, pause, lift".
+
+Under load the frame loop caps its substeps, so the simulation falls behind the wall clock. Checks that let the live app run for a while, such as the black hole's 4 s, therefore count simulation time where they can.
 
 The headless browser renders with SwiftShader on the CPU, so the FPS it reports says nothing about real phones. Physics cost is measured separately; see **Performance** above.
