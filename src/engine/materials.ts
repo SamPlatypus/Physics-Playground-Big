@@ -17,6 +17,12 @@ export interface ShapeUniforms {
   uGrain: { value: number }
   /** Emissive intensity of a fully hot metal body. */
   uGlowMax: { value: number }
+  /** Fire looks, fixed warm colours in every theme: burning glow, a cooling ember's red, char tint. */
+  uFire: { value: THREE.Color }
+  uEmber: { value: THREE.Color }
+  uChar: { value: THREE.Color }
+  /** Emissive intensity of a burning body (an ember's glow scales it by T). */
+  uFireMax: { value: number }
 }
 
 /**
@@ -27,6 +33,10 @@ export interface ShapeUniforms {
  * arrays indexed by the element, and the tint is already in the instance colour,
  * so one program serves every element and a theme switch only changes uniform
  * values. Wood adds a procedural grain; hot metal glows; melting ice turns glossy.
+ *
+ * Wood reuses the two value channels for fire: y is the fire glow (1 while burning,
+ * T on an ember) and z the char amount (dark tint). Metal's y is its heat glow and
+ * ice's z its wet sheen. The fire colours are uniforms too, fixed in every theme.
  */
 export function createShapeMaterial(uniforms: ShapeUniforms, options: { transparent?: boolean } = {}): THREE.MeshStandardMaterial {
   const material = new THREE.MeshStandardMaterial({
@@ -56,6 +66,10 @@ export function createShapeMaterial(uniforms: ShapeUniforms, options: { transpar
         uniform float uElemSheen[4];
         uniform float uGrain;
         uniform float uGlowMax;
+        uniform vec3 uFire;
+        uniform vec3 uEmber;
+        uniform vec3 uChar;
+        uniform float uFireMax;
         varying vec3 vMat;
         varying vec3 vObjPos;`,
       )
@@ -63,11 +77,13 @@ export function createShapeMaterial(uniforms: ShapeUniforms, options: { transpar
         '#include <color_fragment>',
         `#include <color_fragment>
         int elem = int(vMat.x + 0.5);
-        float wet = vMat.z;
+        float wet = elem == 2 ? vMat.z : 0.0;
         if (elem == 1) {
           // Wood: soft growth rings, warped a little so they don't read as stripes.
           float ring = sin(vObjPos.y * 36.0 + sin(vObjPos.x * 5.0 + vObjPos.z * 3.0) * 2.4);
           diffuseColor.rgb *= 1.0 - uGrain * (0.5 + 0.5 * ring);
+          // Char: burning wood darkens as it burns; charred wood and embers are near black.
+          diffuseColor.rgb = mix(diffuseColor.rgb, uChar * (0.75 + 0.25 * ring), vMat.z * 0.92);
         }`,
       )
       .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = mix(uElemRough[elem], 0.04, wet * 0.85);')
@@ -77,14 +93,19 @@ export function createShapeMaterial(uniforms: ShapeUniforms, options: { transpar
         `#include <emissivemap_fragment>
         float rim = pow(1.0 - saturate(dot(normal, normalize(vViewPosition))), 3.0);
         totalEmissiveRadiance += diffuseColor.rgb * (uGlow + rim * uRim + uElemSheen[elem] * (0.4 + rim));
-        // Hot metal: deep cherry red through orange to a bright yellow-orange as it heats.
         float glow = vMat.y;
-        totalEmissiveRadiance += mix(vec3(1.0, 0.1, 0.02), vec3(1.0, 0.56, 0.16), glow * glow) * glow * uGlowMax;
+        if (elem == 1) {
+          // Fire: a burning body glows warm orange; an ember dims toward deep red as it cools.
+          totalEmissiveRadiance += mix(uEmber, uFire, glow * glow) * glow * uFireMax;
+        } else {
+          // Hot metal: deep cherry red through orange to a bright yellow-orange as it heats.
+          totalEmissiveRadiance += mix(vec3(1.0, 0.1, 0.02), vec3(1.0, 0.56, 0.16), glow * glow) * glow * uGlowMax;
+        }
         // Melting ice: a thin water sheen along the silhouette.
         totalEmissiveRadiance += vec3(0.55, 0.8, 1.0) * wet * (0.08 + rim * 0.4);`,
       )
   }
-  material.customProgramCacheKey = () => 'neon-shape-v2'
+  material.customProgramCacheKey = () => 'neon-shape-v3'
   return material
 }
 

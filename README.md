@@ -4,7 +4,7 @@ A mobile-first, offline-ready 3D rigid-body sandbox tuned for Android phones. Sp
 
 You can also shake the phone (or press Tremor) for an earthquake, freeze time and orbit around the moment, save a scene and reload it later, and take a snapshot. Every sound is synthesised live, and four colour themes restyle the whole arena.
 
-Bodies can be made of **Standard**, **Wood**, **Ice** or **Metal**. Each material has its own weight, grip, bounce and look. Heat flows between touching bodies, hot metal glows, and hot ice shrinks step by step until it melts away.
+Bodies can be made of **Standard**, **Wood**, **Ice** or **Metal**. Each material has its own weight, grip, bounce and look. Heat flows between touching bodies, hot metal glows, and hot ice shrinks step by step until it melts away. Light wood with the **Torch** and fire spreads along whatever touches it. Each block burns once, then crumbles into glowing embers that can light the next block, melt ice or heat metal.
 
 **Puzzle mode** swaps the sandbox for three slingshot levels: one heavy ball, one shot, and a red target block to knock off its pedestal. Pull the ball back, aim along the dashed arc, and let go. Clearing a level unlocks the next, and your progress is remembered. Your sandbox is kept in memory and comes back exactly as it was when you exit.
 
@@ -27,23 +27,24 @@ To try it on an Android phone, open the dev server's network URL in Chrome. For 
 | **Arena** | 8 × 8 × 8 m glass box: lit floor with an anti-aliased glowing grid, fresnel glass walls and ceiling (the ceiling contains inverted gravity), a glowing edge frame, and one shadow-casting directional light. |
 | **HUD** | One row that never wraps, even at 360 px or on a short landscape screen. On the left, a compact `FPS • count/150` badge, plus a debris count and a recycle icon at the cap. On the right, 32 px **Mute**, **Freeze** and **Clear** buttons, each with a 44 px touch area. In Puzzle mode the same row shows the level chip (**L1 TOPPLE ⌄**, which opens the level select), the shot counter (**1/1**, labelled *Shots* on wider screens) and **Mute**, **Reset** and **Exit**. |
 | **Control deck** | Two thumb-height rows at the bottom. The top row picks the touch tool (**Grab · Camera · Slice**) and opens the **Forces**, **World** (Environment) and **Tools** drawers. The bottom row starts with the **Sandbox / Puzzle** switch, then the **material chip** (it shows the current material and opens the material picker), then the spawner (**Cube · Sphere · Cylinder · Nitro**): tap for one, hold to keep spawning. In any material other than Standard, the shape icons take that material's tint. It fits a 360 px screen without overlap, and collapses to a single strip on short landscape screens. In Puzzle mode the deck is a single row: the switch, an instruction, and the **World** and **Tools** drawers. |
-| **Touch tools** | *Grab*: one finger grabs, drags and flings bodies. *Camera*: one finger orbits. *Slice*: one finger draws a laser. Two-finger pinch zooms in every tool. |
+| **Touch tools** | *Grab*: one finger grabs, drags and flings bodies. *Camera*: one finger orbits. *Slice*: one finger draws a laser. *Torch* (armed from the Tools drawer): a tap lights wood, or heats metal, ice and Standard to T = 1. Two-finger pinch zooms in every tool. |
 | **Shattering** | A hard enough impact (a ~6 m drop, a hard throw, or a nearby blast) shatters a shape into 4–6 faceted debris shards. Toggle it with **Destructible** in the Forces drawer. |
 | **Laser slicing** | Swipe in Slice mode to cut every shape the beam crosses: cubes become two prisms, spheres two hemispheres, and cylinders two shorter cylinders or two half-cylinders. The beam leaves a glowing trail and sparks. |
 | **Singularities** | Pick **Black hole** or **Repulsor** in the Forces drawer, then tap the arena to place it. Drag its core to move it; tap the core to dismiss it. Only one can exist at a time. |
 | **Nitro** | Hazard-striped blocks with a pulsing reactor core. They detonate on a hard impact, a laser cut, or another blast's shockwave. Neighbours go off as a rolling chain reaction. |
-| **Drawers** | One slide-up sheet with three tabs:<br>• *Forces*: gravity presets (−9.81, −1.62, −3.71, 0, +9.81 m/s²), the singularity picker, **Tremor** and **Destructible**.<br>• *Environment*: the four colour themes, plus restitution (dead thud → superball) and friction (ice glide → high grip) sliders.<br>• *Tools*: **Snapshot**, three save slots, Haptics and Reset view.<br>Changes apply live. While the sheet is open, the 3D view slides and zooms into the area left visible, and picking still lines up. |
+| **Drawers** | One slide-up sheet with three tabs:<br>• *Forces*: gravity presets (−9.81, −1.62, −3.71, 0, +9.81 m/s²), the singularity picker, **Tremor** and **Destructible**.<br>• *Environment*: the four colour themes, plus restitution (dead thud → superball) and friction (ice glide → high grip) sliders.<br>• *Tools*: the **Torch**, **Snapshot**, three save slots, Haptics and Reset view.<br>Changes apply live. While the sheet is open, the 3D view slides and zooms into the area left visible, and picking still lines up. |
 | **Sound** | Procedural Web Audio, with no sample files:<br>• collisions: pentatonic tones, where heavy hits are low thuds and light hits are crisp ticks<br>• shatter: a crystalline burst<br>• slice: a whoosh plus a knife hiss<br>• Nitro: a sub-bass boom that rises in pitch along a chain<br>• singularities: a black-hole rumble and a pulsing repulsor hum<br>• tremor: an escalating rumble<br>• a shutter click for snapshots<br>The Mute state is remembered. |
 | **Tremor** | Shake the phone hard (more than 18 m/s² of linear acceleration) or press **Tremor**. Every body is woken, then horizontal gravity oscillates (`g_x = sin(2π·3.4·t)·6 m/s²`) for 1.2 s with small vertical bounces and a settling decay. It comes with a rumble and a `[40,60,40,80,50]` vibration pattern. |
 | **Themes** | **Industrial** (default): charcoal, hazard yellow, safety orange, concrete. **Neon Synth**: dark violet, hot pink, cyan, lime. **Pastel Clay**: terracotta, sage, peach, sky blue. **Blueprint**: navy, white grid, wireframe shades. A theme retints the arena, lights and UI accent, and recolours every live body. |
-| **Materials** | The material chip opens a sheet with four cards: **Standard** (the classic shapes), **Wood** (light and grippy; marked flammable for the fire coming in the next pass), **Ice** (slippery and slightly see-through; melts when hot) and **Metal** (heavy and dead; glows when hot). The choice applies to every new body, Nitro included, and is remembered. Each material keeps its own tint, roughness and metalness in all four themes. |
-| **Heat** | Temperature runs from 0 (ambient) to 1. Heat flows between bodies in real contact and fades slowly back to ambient. Metal conducts five times faster than the other materials. Above 0.3 metal glows, from cherry red to yellow-orange. Above 0.4 ice gets a water sheen and melts: it shrinks by 15% five times, with a short hiss each time, and then dissolves. There is no heat source in the normal UI yet; fire and the Torch come in the next pass. |
-| **Freeze** | Stops `world.step()` while rendering continues: orbit, pinch and two-finger pan around the paused moment. Heat and melting pause too. Sounds and the singularity drone cut out immediately. |
-| **Save / load** | Three `localStorage` slots. Debris is never saved; sliced halves keep their cut shape. Each body's material is saved, but temperature, pins and melt progress are not: a loaded scene comes back cold. Saves from before materials load as Standard. A loaded scene comes back frozen with zero velocity, and bodies that were at rest come back asleep. |
+| **Materials** | The material chip opens a sheet with four cards: **Standard** (the classic shapes), **Wood** (light and grippy; it burns), **Ice** (slippery and slightly see-through; melts when hot) and **Metal** (heavy and dead; glows when hot). The choice applies to every new body, Nitro included, and is remembered. Each material keeps its own tint, roughness and metalness in all four themes. |
+| **Heat** | Temperature runs from 0 (ambient) to 1. Heat flows between bodies in real contact and fades slowly back to ambient. Metal conducts five times faster than the other materials. Above 0.3 metal glows, from cherry red to yellow-orange. Above 0.4 ice gets a water sheen and melts: it shrinks by 15% five times, with a short hiss each time, and then dissolves. Heat comes from the Torch and from fire. |
+| **Fire** | Sandbox only. A Torch tap lights intact wood that has never burned. A burning block is held at T = 1 for 6 s, glowing orange and darkening, then it has burned for good. With **Destructible** on it crumbles into embers; with it off it chars in place, dark and cooling. Fire spreads only through contact: wood that touches a burning block, metal above 0.7 or an ember above 0.4 for 1 s catches. At most 24 blocks burn at once; a block that is ready while the fire is at the cap catches as soon as a slot frees. Embers are debris that glow with their heat, cool fast (0.3/s), conduct like anything else and fade like any debris. Nothing that is debris ever catches fire. |
+| **Freeze** | Stops `world.step()` while rendering continues: orbit, pinch and two-finger pan around the paused moment. Heat, melting and fire pause too, and the Torch can't be used. Sounds and the singularity drone cut out immediately. |
+| **Save / load** | Three `localStorage` slots. Debris is never saved; sliced halves keep their cut shape. Each body's material is saved, and so is whether wood has burned (a block burning at save time saves as charred), but temperature, pins and melt progress are not: a loaded scene comes back cold, with no fire. Saves from before materials load as Standard. A loaded scene comes back frozen with zero velocity, and bodies that were at rest come back asleep. |
 | **Snapshot** | Renders a clean full-frame image, encodes it as PNG, and opens a preview with **Download** (and **Share** where the browser supports sharing files). |
 | **Haptics** | `navigator.vibrate`: 10 ms spawn tick; 15 ms grab and slice taps; 30 ms fling; 25 ms slingshot launch; 40 ms puzzle victory; 20 ms collision rumble (at most once every 120 ms); `[40, 30, 80]` per explosion (at most once every 200 ms); the tremor pattern. It no-ops where unsupported and can be toggled in Tools. |
 | **Offline** | A Workbox service worker precaches everything (about 5 MB, mostly Rapier's inlined WASM). Updates prompt instead of auto-reloading, so a running simulation is never wiped. |
-| **Puzzle mode** | Three levels, each a fixed pedestal with blocks that start asleep and can't break until the first shot, a red target block marked by a bobbing chevron, and a heavy ball (4 kg) in a slingshot:<br>• **L1 Topple**: a 4-block tower; knock the red top block off.<br>• **L2 Shielded**: the target sits at the back, behind a low wall. Lob the ball over it.<br>• **L3 Chain**: a heavy stack guards the target. Hit the Nitro block beside it, or hit the stack hard.<br>Touch the ball and drag back: it moves on a fixed aim plane through the launch point, the rubber bands stretch, camera orbit is off, and a dashed arc previews the flight. A longer pull is both stronger and steeper (25° → 70°), and sideways aims the shot. Let go to fire, with a twang and a 25 ms buzz. You get one shot (**1/1 → 0/1**); further drags just orbit the camera.<br>**Victory** comes the moment the target drops below the pedestal top; **Defeat** once everything has settled. A compact card offers **Retry**, **Next** and **Levels**, and the camera can still orbit behind it. **Reset** rebuilds the level and reloads the shot. Spawning, slicing, singularities, Tremor, Freeze, Clear All and Save/Load are off; theme, Mute, Snapshot and camera orbit still work. |
+| **Puzzle mode** | Three levels, each a fixed pedestal with blocks that start asleep and can't break until the first shot, a red target block marked by a bobbing chevron, and a heavy ball (4 kg) in a slingshot:<br>• **L1 Topple**: a 4-block tower; knock the red top block off.<br>• **L2 Shielded**: the target sits at the back, behind a low wall. Lob the ball over it.<br>• **L3 Chain**: a heavy stack guards the target. Hit the Nitro block beside it, or hit the stack hard.<br>Touch the ball and drag back: it moves on a fixed aim plane through the launch point, the rubber bands stretch, camera orbit is off, and a dashed arc previews the flight. A longer pull is both stronger and steeper (25° → 70°), and sideways aims the shot. Let go to fire, with a twang and a 25 ms buzz. You get one shot (**1/1 → 0/1**); further drags just orbit the camera.<br>**Victory** comes the moment the target drops below the pedestal top; **Defeat** once everything has settled. A compact card offers **Retry**, **Next** and **Levels**, and the camera can still orbit behind it. **Reset** rebuilds the level and reloads the shot. Spawning, slicing, singularities, Tremor, Freeze, Clear All, Save/Load, the Torch and fire are off; theme, Mute, Snapshot and camera orbit still work. |
 | **Persistence** | Gravity, sliders, touch tool, theme, material, Mute, and the Destructible and Haptics toggles are remembered in `localStorage`, alongside the save slots. Puzzle progress (cleared levels and the last level played) has its own key, `pp.puzzle.progress`, separate from the save slots. If storage is unavailable the app still works, with in-memory settings. |
 
 ## How the key safeguards work
@@ -152,7 +153,7 @@ All physics and rendering live in `src/engine/PhysicsEngine.ts`, outside React. 
   | Material | Density | Friction | Bounce | Notes |
   | --- | --- | --- | --- | --- |
   | Standard | ×1 | ×1 | ×1 | the original behaviour, unchanged |
-  | Wood | ×0.55 | ×1 | ×0.85 | `flammable: true` (no effect until fire arrives) |
+  | Wood | ×0.55 | ×1 | ×0.85 | `flammable: true`: burns (see Pass 4A-2a) |
   | Ice | ×0.92 | ×0.08 | ×0.8 | slightly translucent, melts |
   | Metal | ×3 | ×0.85 | ×0.35 | glows when hot |
 
@@ -170,10 +171,10 @@ All physics and rendering live in `src/engine/PhysicsEngine.ts`, outside React. 
 - **What a melt step wakes.** Replacing a collider makes Rapier wake everything touching it. The engine works out which bodies rest on the ice (directly or through a stack, following contact normals that point upward) and wakes only the ice and those bodies. Any other sleeping neighbour that Rapier woke is put back to sleep after the next step, as long as it is still at rest.
 - **Debug heater (dev builds only).** The dev server exposes the engine as `window.__playground`:
   - `setTemp(id, T)` sets a temperature once.
-  - `pinTemp(id, T)` holds a body at T on every heat tick until `pinTemp(id, null)` clears it. This is the hook fire and the Torch will use.
+  - `pinTemp(id, T)` holds a body at T on every heat tick until `pinTemp(id, null)` clears it. This is the hook fire uses.
   - `getTemp(id)` reads one back.
 
-  None of them wake the body. There is no heater in the normal UI.
+  None of them wake the body. In the normal UI, the Torch (Pass 4A-2a) is the heater.
 - **Integration.** Freeze pauses heat ticks and melting. Clear All removes every body and resets the heat clock and melt log. Saves keep each body's material but come back cold, with no pins and no melt progress. Entering Puzzle mode stashes the materials with the rest of the sandbox and pauses heat; exiting restores them cold. Puzzle levels are built exactly as before.
 
 Physics character per shape lives in `src/engine/constants.ts`:
@@ -187,6 +188,47 @@ Physics character per shape lives in `src/engine/constants.ts`:
 
 A body's material then scales its shape's density, friction and bounce (see the table above).
 
+## Pass 4A-2a: Fire
+
+Fire is the first heat source in the normal UI. This pass is the logic and the looks; particles, fire audio, haptics and burning slices come in 4A-2b.
+
+- **The core rule.** A body can burn only if it is Wood, is not debris and has never burned (`canIgnite()` in `src/engine/fire.ts`). It is checked wherever an ignition happens: Torch, spread and the engine's own `ignite()`. Debris never ignites, ember or impact shard alike, and every body burns at most once.
+- **The rules are pure.** `fireTick()` in `src/engine/fire.ts` has no Three.js or Rapier imports, so it is unit tested directly. The engine runs it right after every heat tick (6 physics steps, 0.1 s of simulation time), so it shares the heat clock: paused while frozen and in Puzzle mode. Timers count ticks, not seconds, so they never drift. Each tick:
+  1. Each body is marked as an ignition source or not, from the start-of-tick state: burning, metal above 0.7, or an ember above 0.4.
+  2. Burns advance; at 60 ticks (6 s) a burn is over.
+  3. Each intact, never-burned wood body builds its exposure timer while it touches any source. Without a source the timer survives two ticks and resets on the third (0.3 s). At 10 ticks (1 s) the body is ready.
+  4. Burn-outs are handled, then ready bodies ignite while fewer than 24 burn. The rest are deferred: their timers stay full and they are retried on the next tick, as long as they still touch a source.
+- **Burning.** Ignition pins the body at T = 1 through the 4A-1 `pinTemp` hook. It doesn't wake the body or anything it touches, so fire spreads through a sleeping stack while it sleeps. After 6 s the body is marked burned and then:
+  - *Destructible on:* it crumbles into embers through the normal shatter path (`fracture()`), which wakes its neighbours as any shatter does. The crumble is silent until fire audio arrives, but keeps the impact ring. A crumbling body keeps burning, and keeps its slot under the cap, until it breaks up a step or two later (at most 2 fractures per step). If the shatter cap leaves room for no fragments at all, the body is simply removed.
+  - *Destructible off:* it chars in place. It goes dark, is unpinned, cools normally and makes no embers. Turning Destructible off while a body waits to crumble chars it instead.
+- **Shard type comes from the parent at the moment it breaks.** A burning parent makes embers, whether it burned out, was thrown into the floor or was caught in a Nitro blast. Any other parent makes impact shards: debris with the parent's look (charred wood keeps its char), never flammable, conducting and cooling normally.
+- **Embers.** An ember is debris with `isEmber`. It is born at T = 1, charred, with a red glow of 0.6 × T. It conducts like any body, so embers melt ice and heat metal, and it is an ignition source while T > 0.4. Embers cool at 0.3/s, where everything else cools at 0.05/s (`heatTick()` now takes a per-body cooling rate), and they end through the normal debris lifecycle: 2 s slow, 4 s at rest, or 12 s at most. One ember cooling freely on a cold block is still at about 0.48 when the block catches, 1 s later.
+- **Slices (until 4A-2b).** Slicing a burning block puts it out: both halves are charred, unpinned, make no embers and can't burn again. Halves of unburned wood stay flammable.
+- **The Torch.** Switch it on in the Tools drawer and the drawer closes. The Tools button wears a flame, the three deck tools show unchecked, and a hint reads *Torch · tap wood to light it*. A tap:
+  - on intact, never-burned wood lights it, unless 24 are already burning; then it does nothing and isn't queued
+  - on metal, ice or Standard sets T = 1 once (no pin)
+  - on debris, burning wood or charred wood does nothing
+
+  Taps never grab or orbit. Picking a deck tool puts the Torch away. It is hidden in Puzzle mode, and while frozen the switch is disabled and taps go to the camera.
+- **Looks.** Wood uses the two spare instance channels that metal and ice use for glow and wetness: one for the fire glow and one for char. A burning body glows a fixed warm orange through shared uniforms (`uFire`, `uEmber`, `uFireMax`). It darkens towards `uChar` as it burns (0.3 → 0.7) and is fully dark once burned. Embers glow red-orange, dimming with T. The colours are the same in every theme and never recompile: a theme switch leaves the fire uniforms alone.
+- **Integration.**
+  - Freeze pauses burns, exposure and ember cooling. Clear All removes every fire and ember and resets the fire log.
+  - Saves store `hasBurned` on intact bodies, and a body burning at save time saves as charred. Debris is never saved.
+  - Entering Puzzle mode stashes the sandbox through the same save path, so every fire goes out and burning bodies come back charred on exit. The levels play exactly as before.
+- **Debug hooks (dev builds).** On `window.__playground`:
+  - `debugTorch(id)` taps a body with the Torch, through the same code as a real tap.
+  - `debugShatter(id)` and `debugSlice(id)` break or cut a body through the normal paths and return the new ids.
+  - `debugPlace(id, x, y, z)` puts a body somewhere at rest.
+  - `debugBlockRecycling(on)` makes the recycler find nothing.
+  - `debugAdvanceTimed(s)` times every physics step.
+  - `debugSnapshot().fire` holds the burning and ember counts, the peaks, and logs of ignitions (with their sources), burn-outs, crumbles and Torch taps.
+
+Notes from building it:
+
+- **Zero-fragment crumbles are rare.** At the 150 cap the shatter path recycles debris or the oldest body to make room, so a crumble nearly always gets its embers. A zero-fragment crumble happens only when nothing can be recycled, which the test forces with `debugBlockRecycling(true)`.
+- **Ice needs more than one ember.** A single ember can't hold ice above the 0.4 melt threshold: it peaks around 0.33. Several embers on the ice melt it.
+- **Hot metal debris lights wood.** Metal shards above 0.7 count as ignition sources, like any metal.
+
 ## Performance
 
 Physics cost was measured by stepping the real engine with rendering paused, on a 2.1 GHz Xeon. A mid-range phone is roughly 2–4× slower; a 60 fps frame is 16.7 ms.
@@ -199,6 +241,7 @@ Physics cost was measured by stepping the real engine with rendering paused, on 
 | Black hole crushing 149 bodies into its core | 1.9 / 2.7 / 3.5 ms |
 | 8-block Nitro chain through 100 breakables | 1.1 / 1.8 / 2.9 ms |
 | One heat tick: 150 bodies, all hot, 160–190 touching pairs | 0.04–0.07 / 0.1–0.2 / 0.3 ms |
+| A 40-block wood pile burning out (about 35 blocks burn, up to ~130 bodies with embers), 60 s | 0.15–0.25 / 1.3–2.3 / 2.5–4.5 ms |
 
 A heat tick runs once every 6 physics steps, so it adds well under 0.01 ms per step on average. Walking Rapier's contact manifolds directly cost about 0.35 ms per tick, with garbage-collection spikes from the WASM wrappers; the event-driven contact sets replaced that.
 
@@ -224,6 +267,7 @@ src/
     themes.ts             the four colour themes and the spawn colour cycle
     elements.ts           materials (Standard / Wood / Ice / Metal): physics scales and per-theme looks
     heat.ts               pure heat model: conduction tick, cooling, metal glow curve, ice melt steps
+    fire.ts               pure fire rules: who can burn, ignition sources, exposure timers, the cap
     puzzle.ts             Puzzle mode constants, aim mapping, trajectory prediction, scenery /
                           slingshot / aim-arc / target-marker visuals
     levels.ts             the three puzzle levels as data
@@ -239,14 +283,15 @@ src/
 scripts/
   touch-test.cjs          end-to-end Android touch test (Playwright)
   heat.test.mjs           unit tests for the pure heat model (node --test)
+  fire.test.mjs           unit tests for the pure fire rules (node --test)
   generate-icons.mjs      renders public/favicon.svg into the PWA PNG icons
 ```
 
 ## Testing
 
-`npm run test:unit` runs the unit tests for the pure heat model (`scripts/heat.test.mjs`, on Node's built-in test runner; Node 22.18 or later loads the TypeScript module directly). `npm test` runs the unit tests and then the touch test.
+`npm run test:unit` runs the unit tests for the pure heat and fire models (`scripts/heat.test.mjs` and `scripts/fire.test.mjs`, on Node's built-in test runner; Node 22.18 or later loads the TypeScript modules directly). `npm test` runs the unit tests and then the touch test.
 
-The 11 unit tests cover:
+The 11 heat unit tests cover:
 
 - the constants
 - harmonic-mean pairing
@@ -259,9 +304,24 @@ The 11 unit tests cover:
 - melt progress and step counting
 - a model-level check of the stack ratio
 
+The 12 fire unit tests cover:
+
+- the constants
+- the core rule as a truth table: only intact, never-burned wood can burn
+- ignition sources and their thresholds (metal above 0.7, embers above 0.4)
+- exposure gaps: two quiet ticks are survived, the third resets the timer
+- spread down a chain, one block per second, each burning 6 s
+- a 40-body clique under the cap of 24: never more than 24 burning, deferred ignitions fire as slots free, every body burns exactly once, and the fire goes out
+- a hub with 30 leaves: once the hub burns out, deferred leaves that lose their source reset and are dropped
+- debris never ignites, whatever it touches
+- a crumbling body keeps its slot under the cap
+- the glow and char looks
+- per-body cooling rates in `heatTick()`
+- an ember cooling freely on cold wood lights it after 1 s, still above 0.4
+
 `npm run test:touch` drives the dev server in an emulated Pixel 7 using real touch events over the Chrome DevTools Protocol. Start `npm run dev` first. It needs Playwright with Chromium available to Node (`npm i -D playwright && npx playwright install chromium` if you don't have it).
 
-The script checks 231 behaviours.
+The script checks 272 behaviours.
 
 **Phase 1**
 
@@ -375,6 +435,49 @@ The heat checks drive the engine through the debug heater and `debugAdvance()`, 
   - *grab works with dock open* now tries up to three of the stillest visible bodies, each from a fresh snapshot. With friction 0 and bounce 1 still applied at that point, a sliding body could move out from under the finger.
   - The cold-pile check waits up to 20 s for low-friction ice to stop rolling before it holds the pile for 2 s.
   - The melt wake check reads the far body's state right after each step, and fails if a step woke it while it was asleep and untouched. It used to check only once at the very end, so a cylinder that toppled off the shrinking ice and rolled into the far body could fail it, even though no melt step had woken it.
+
+**Pass 4A-2a: Fire**
+
+Like the heat checks, these step the engine with `debugAdvance()` inside a single page call, and count heat ticks rather than wall-clock time.
+
+- **1. Burn-out:** a lit block is pinned at T = 1, glowing and darkening, for 6 s (± one tick). Its crumble goes through the shatter path and makes only embers: `isEmber` and `isDebris`, non-flammable, burned, at T = 1 when made.
+- **2. Ember spread:** an ember cooling freely (no pin) is dropped on intact wood. The wood catches after exactly 10 exposed ticks (1 s), from that ember, with its T still above 0.4 (about 0.48).
+- **3. No debris fires:** embers touching other embers and impact shards (contacts confirmed) never build exposure or burn.
+- **4. Ember lifecycle:** over 1 s alone, an ember's T falls by exactly e^−0.3 and an impact shard's by e^−0.05; ember glow is 0.6 × T. In Zero-G, where embers never rest, none outlives the 12 s debris cap.
+- **5. Impact shards:** cold wood slammed into the floor breaks into plain shards: debris, not embers, never flammable, uncharred. A Torch tap on each does nothing. Pinned at T = 1 for 10 s and thrown back at a metal block held at T = 1 every second (in Zero-G, so they stay alive), none ever builds exposure or burns.
+- **6. Breaking a fire:** burning wood caught in a Nitro blast, or flicked into the floor, breaks into embers. Slicing burning wood makes two charred halves: not burning, unpinned, no embers, never relit. Halves of unburned wood stay flammable.
+- **7. Loop test:** a block is lit in a dense 40-block wood pile (built with Destructible off, then switched on), then 60 s of simulation run. No body burns twice, never more than 24 burn at once, the fire goes out (in about 25 s), bodies stay at or under 150, no ignition event is ever on debris, and the physics step p95 stays under 16.7 ms. The step timings are printed as a `BENCH fire pile:` line.
+- **8. Destructible off:** the block chars in place at 6 s, with no embers and no crumble. It stays dark, unpinned and cooling, can't relight against its burning neighbour, and a Torch tap is ignored.
+- **Looks:** across all four themes, twice round:
+  - Burning wood reads warm orange, charred wood dark, and plain wood in between, on rendered pixels.
+  - The fire colours read back the same every time.
+  - The program count doesn't change on the second round.
+  - The screenshot `48-fire-looks.png` is saved for review.
+- **9. Ice:** four embers dropped on an ice block heat it past 0.4 and advance its melt.
+- **10. Save / load:** charred wood loads charred and non-flammable; a block burning at save time loads charred; unburned wood loads flammable; the embers lying about aren't saved.
+- **11. Torch (real taps):**
+  - The switch arms it: the drawer closes, the Tools button wears the flame, no deck tool is checked, and the toast explains it.
+  - A tap lights wood and heats metal, ice and Standard to T = 1 without pinning.
+  - Taps on burning wood, charred wood and fresh debris do nothing, with nothing grabbed and the camera unmoved.
+  - While frozen, the switch is disabled and a tap does nothing.
+  - In Puzzle mode the switch is gone and the Torch refuses. Back in the sandbox it stays off.
+- **12. Torch at the cap:** with 24 burning, a tap on a 25th block reports `capped`. The block never burns or builds exposure while the others burn out, and a tap afterwards lights it.
+- **13. Hot metal:** metal held at 0.72 lights the wood it rests on after exactly 10 exposed ticks; at 0.68 it never builds exposure.
+- **14. Exposure gaps:** a hot metal block is lifted off and put back. After a 2-tick gap the timer resumes, so 5 + 5 ticks light the wood. After a 3-tick gap it has reset, and 10 more are needed.
+- **15. Deferral:** with 24 burning, a block touching hot metal is ready at 1 s. It waits, retried on 45 ticks, and catches on the very tick the first fire burns out, which puts the count straight back to 24.
+- **16. Sleeping wood:** lighting a sleeping stack wakes nothing. The fire spreads through it while it sleeps, and the next to metal heats, until the burn-out crumble wakes the neighbours.
+- **17. Zero fragments:** at 150 bodies with recycling blocked, a burn-out crumble gets no fragments and the block is removed (149 left, no embers).
+- **18. Freeze and Clear:**
+  - Freeze holds burn ticks, exposure ticks and ember temperatures through 1 s of real time and forced stepping.
+  - They all resume on unfreeze.
+  - Clear All removes every fire, ember and log, and new wood starts fresh.
+- **19. Puzzle:** with fire and embers in the sandbox, the 3B-B scripted shots on L1–L3 give the same wins and losses, with no wood, fire or heat ticks and the Torch refused. Exiting brings the sandbox back with the burning block charred.
+- **20. Layout:** at 360×740 and 740×360:
+  - The Torch switch and Snapshot share one row in the Tools drawer, 48 px tall and unclipped.
+  - Arming closes the drawer and the deck stays one row with the flame on Tools.
+  - The Torch hint fits between the HUD and the deck.
+  - A real tap lights wood.
+  - Screenshots are saved as `49-torch-drawer-<W>x<H>.png` and `50-torch-armed-<W>x<H>.png`.
 
 Strokes that must be fast carry explicit event timestamps. Headless SwiftShader can stall a DevTools touch call for a whole slow frame, which would otherwise make a flick look like "move, pause, lift".
 

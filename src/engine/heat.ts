@@ -12,7 +12,8 @@
  *     k_pair the harmonic mean of the two conductivities. All deltas are computed
  *     from the start-of-tick temperatures and applied together, so the result
  *     doesn't depend on the order of the pairs.
- *  3. T is clamped to [0, 1], then cools toward ambient: T ×= e^(−cooling·dt).
+ *  3. T is clamped to [0, 1], then cools toward ambient: T ×= e^(−cooling·dt)
+ *     (cooling is per body when given: embers cool faster than anything else).
  *  4. T below the snap threshold becomes exactly 0.
  *  5. Pins are applied again, so a pinned body reads its pin at all times.
  */
@@ -56,6 +57,7 @@ export const NO_PIN = Number.NaN
  * @param pins per-body pinned temperature, or a non-finite value when not pinned (optional)
  * @param dt tick length in seconds
  * @param out optional output array (may not alias `temps`)
+ * @param cooling optional per-body cooling rate (1/s); HEAT.cooling when omitted (embers cool faster)
  * @returns the end-of-tick temperatures
  */
 export function heatTick(
@@ -65,6 +67,7 @@ export function heatTick(
   pins: ArrayLike<number> | null = null,
   dt: number = HEAT.dt,
   out: number[] | Float64Array = new Array<number>(temps.length),
+  cooling: ArrayLike<number> | null = null,
 ): number[] | Float64Array {
   const n = temps.length
   // 1. Start-of-tick temperatures (pins applied) and zeroed deltas, in module-level
@@ -86,8 +89,10 @@ export function heatTick(
     delta[j] -= d
   }
   // 3–5. Apply together, clamp, cool, snap, hold pins.
-  const keep = Math.exp(-HEAT.cooling * dt)
+  const keepDefault = Math.exp(-HEAT.cooling * dt)
   for (let i = 0; i < n; i++) {
+    const c = cooling ? cooling[i] : HEAT.cooling
+    const keep = c === HEAT.cooling ? keepDefault : Math.exp(-c * dt)
     let t = clamp01(start[i] + delta[i]) * keep
     if (t < HEAT.snap) t = 0
     const pin = pins ? pins[i] : NO_PIN

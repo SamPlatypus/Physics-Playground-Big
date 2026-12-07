@@ -9,7 +9,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host",
     "typecheck": "tsc --noEmit",
-    "test:unit": "node --test scripts/heat.test.mjs",
+    "test:unit": "node --test scripts/heat.test.mjs scripts/fire.test.mjs",
     "test:touch": "node scripts/touch-test.cjs",
     "test": "npm run test:unit && npm run test:touch",
     "icons": "node scripts/generate-icons.mjs"

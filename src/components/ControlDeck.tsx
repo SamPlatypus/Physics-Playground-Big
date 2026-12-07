@@ -4,6 +4,7 @@ import {
   Boxes,
   Circle,
   Cylinder,
+  Flame,
   Globe,
   Hand,
   Orbit,
@@ -23,6 +24,7 @@ import { TapButton } from './TapButton'
 export type DrawerTab = 'forces' | 'environment' | 'tools'
 
 interface Props {
+  /** Active touch tool. 'torch' (armed from the Tools drawer) leaves the three deck tools unchecked. */
   mode: InteractionMode
   onMode: (mode: InteractionMode) => void
   onSpawn: (kind: ShapeKind) => void
@@ -146,6 +148,9 @@ export function ControlDeck({
 
   const drawerButton = ({ id, label, aria, Icon }: (typeof DRAWERS)[number], tall = false) => {
     const open = drawer === id
+    // The Torch lives in the Tools drawer: while it is the touch tool, that button wears a flame.
+    const torch = id === 'tools' && mode === 'torch'
+    const ToolIcon = torch ? Flame : Icon
     return (
       <TapButton
         key={id}
@@ -153,11 +158,12 @@ export function ControlDeck({
         aria-expanded={open}
         aria-controls="settings-drawer"
         aria-label={aria}
+        data-torch={torch || undefined}
         className={`flex ${tall ? 'h-[60px] [@media(max-height:500px)]:h-12' : 'h-12'} w-11 shrink-0 flex-col items-center justify-center gap-0.5 rounded-2xl border transition-colors active:scale-95 ${
-          open ? 'border-neon/50 bg-neon/15 text-neon' : 'border-white/5 bg-panel-2/80 text-ink'
+          open ? 'border-neon/50 bg-neon/15 text-neon' : torch ? 'border-amber/55 bg-amber/12 text-amber' : 'border-white/5 bg-panel-2/80 text-ink'
         }`}
       >
-        <Icon className="size-4" strokeWidth={1.9} />
+        <ToolIcon className="size-4" strokeWidth={1.9} />
         <span className="max-w-full truncate text-[9px] font-bold tracking-[0.04em] uppercase">{label}</span>
       </TapButton>
     )

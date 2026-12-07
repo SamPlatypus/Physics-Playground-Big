@@ -51,6 +51,7 @@ const MODE_TOASTS: Record<InteractionMode, string> = {
   interact: 'Grab · drag shapes to fling them',
   camera: 'Camera · drag to orbit, pinch to zoom',
   slice: 'Slice · swipe across shapes to cut them',
+  torch: 'Torch · tap wood to light it, metal or ice to heat it',
 }
 
 const SINGULARITY_NAMES: Record<SingularityType, string> = {
@@ -119,6 +120,11 @@ export default function Playground({ rapier }: PlaygroundProps) {
   const [progress, setProgress] = useState<PuzzleProgress>(loadProgress)
   const [levelsOpen, setLevelsOpen] = useState(false)
   const [materialsOpen, setMaterialsOpen] = useState(false)
+  /** The Torch is armed (from the Tools drawer): it overrides the deck's touch tool until put away. */
+  const [torch, setTorch] = useState(false)
+  // Sandbox only: Puzzle mode puts it away.
+  const torchOn = torch && !puzzle.active
+  const touchMode: InteractionMode = torchOn ? 'torch' : mode
 
   // Latest settings, read once when the engine boots (later changes go through setters).
   const initial = useRef({ gravity, restitution, friction, mode, destructible, theme })
@@ -181,8 +187,11 @@ export default function Playground({ rapier }: PlaygroundProps) {
     engineRef.current?.setMaterial(restitution, friction)
   }, [restitution, friction])
   useEffect(() => {
-    engineRef.current?.setMode(mode)
-  }, [mode])
+    engineRef.current?.setMode(touchMode)
+  }, [touchMode])
+  useEffect(() => {
+    if (puzzle.active) setTorch(false)
+  }, [puzzle.active])
   useEffect(() => {
     engineRef.current?.setDestructible(destructible)
   }, [destructible])
@@ -289,10 +298,28 @@ export default function Playground({ rapier }: PlaygroundProps) {
 
   const changeMode = useCallback(
     (next: InteractionMode) => {
+      setTorch(false) // picking a deck tool puts the Torch away
       setMode(next)
       showToast(MODE_TOASTS[next])
     },
     [setMode, showToast],
+  )
+
+  const toggleTorch = useCallback(
+    (on: boolean) => {
+      const engine = engineRef.current
+      if (!engine || engine.isPuzzle || (on && engine.isFrozen)) return
+      setTorch(on)
+      haptics.tick()
+      if (on) {
+        // Out of the way, so the arena can be tapped.
+        setDrawer(null)
+        showToast(MODE_TOASTS.torch)
+      } else {
+        showToast(MODE_TOASTS[mode])
+      }
+    },
+    [mode, showToast],
   )
 
   const chooseSingularity = useCallback(
@@ -440,6 +467,7 @@ export default function Playground({ rapier }: PlaygroundProps) {
   if (puzzle.active) {
     // no floating hint
   } else if (singularity.type && !singularity.placed) hint = `Tap inside the arena to place the ${SINGULARITY_NAMES[singularity.type]}`
+  else if (torchOn && !frozen && !drawer) hint = 'Torch · tap wood to light it'
   else if (stats.bodies === 0) hint = 'Tap a shape below to spawn it'
   else if (!hasGrabbed && mode === 'interact' && !drawer && !frozen) hint = 'Touch & drag a shape — let go to fling'
 
@@ -539,6 +567,8 @@ export default function Playground({ rapier }: PlaygroundProps) {
         onRestitution={setRestitution}
         friction={friction}
         onFriction={setFriction}
+        torch={torchOn}
+        onTorch={toggleTorch}
         slots={slots}
         onSave={saveSlot}
         onLoad={loadSlot}
@@ -551,7 +581,7 @@ export default function Playground({ rapier }: PlaygroundProps) {
       />
 
       <ControlDeck
-        mode={mode}
+        mode={touchMode}
         onMode={changeMode}
         onSpawn={spawn}
         nextColor={nextColor}

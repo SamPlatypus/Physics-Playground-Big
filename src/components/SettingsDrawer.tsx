@@ -7,6 +7,7 @@ import {
   Disc3,
   Download,
   Earth,
+  Flame,
   Hammer,
   Lock,
   Moon,
@@ -58,6 +59,9 @@ interface Props {
   friction: number
   onFriction: (value: number) => void
   // Tools
+  /** The Torch is the touch tool (sandbox only; it can't be armed while frozen). */
+  torch: boolean
+  onTorch: (on: boolean) => void
   slots: (SlotMeta | null)[]
   onSave: (slot: number) => void
   onLoad: (slot: number) => void
@@ -330,15 +334,41 @@ function EnvironmentPanel(p: Props) {
 }
 
 function ToolsPanel(p: Props) {
+  const snapshot = (
+    <TapButton
+      onTap={p.onPhoto}
+      aria-label="Take snapshot"
+      className="flex h-12 w-full min-w-0 items-center justify-center gap-2 rounded-xl border border-neon/45 bg-neon/12 text-xs font-bold tracking-[0.12em] text-neon uppercase active:scale-[0.98]"
+    >
+      <Camera className="size-4 shrink-0" /> <span className="truncate">Snapshot</span>
+    </TapButton>
+  )
   return (
     <>
-      <TapButton
-        onTap={p.onPhoto}
-        aria-label="Take snapshot"
-        className="flex h-12 w-full items-center justify-center gap-2 rounded-xl border border-neon/45 bg-neon/12 text-xs font-bold tracking-[0.12em] text-neon uppercase active:scale-[0.98]"
-      >
-        <Camera className="size-4" /> Snapshot
-      </TapButton>
+      {p.puzzle ? (
+        // No fire in Puzzle mode: the Torch is hidden.
+        snapshot
+      ) : (
+        <>
+          <SectionHeader title="Torch" aside={p.frozen ? 'Unfreeze to use it' : 'Lights wood · heats metal and ice'} />
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <TapButton
+              role="switch"
+              aria-checked={p.torch}
+              aria-label="Torch"
+              disabled={p.frozen}
+              onTap={() => p.onTorch(!p.torch)}
+              data-testid="torch-toggle"
+              className={`flex h-12 min-w-0 items-center justify-center gap-1.5 rounded-xl border px-1 text-xs font-bold tracking-[0.12em] uppercase transition-colors active:scale-[0.98] disabled:opacity-45 ${
+                p.torch ? 'border-amber/60 bg-amber/15 text-amber shadow-[0_0_18px_-6px_var(--color-amber)]' : IDLE
+              }`}
+            >
+              <Flame className="size-4 shrink-0" /> <span className="truncate">{p.torch ? 'Torch on' : 'Torch'}</span>
+            </TapButton>
+            {snapshot}
+          </div>
+        </>
+      )}
 
       <div className="mt-3.5">
         <SectionHeader title="Saved scenes" aside={p.puzzle ? 'Sandbox only' : "Debris isn't saved · loads frozen"} />

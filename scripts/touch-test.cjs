@@ -5,7 +5,8 @@
 //
 // Drives real CDP touch events: spawning, grab / drag / fling, the OrbitControls
 // safeguard, both gesture modes, the 150-body cap, gravity presets, material
-// sliders, Clear All and the haptics calls (navigator.vibrate is stubbed to record).
+// sliders, Clear All and the haptics calls (navigator.vibrate is stubbed to record),
+// and everything since: drawers, themes, Puzzle mode, materials and heat, and fire.
 // The dev build exposes the engine as window.__playground for introspection.
 const { chromium, devices } = require('playwright')
 const fs = require('fs')
@@ -2114,6 +2115,1028 @@ let crashState = null
     await sleep(400)
   }
 
+  // =====================================================================
+  // Pass 4A-2a: fire (Torch, burning, spread, embers). No particles or audio yet.
+  // =====================================================================
+  {
+    const ev = (fn, arg) => page.evaluate(fn, arg)
+    const fresh = async () => {
+      await ev(() => {
+        const e = window.__playground
+        e.setFrozen(false)
+        e.setGravity(-9.81)
+        e.setDestructible(true)
+        e.debugBlockRecycling(false)
+        e.clearAll()
+        e.debugAdvance(0.4)
+        e.debugFireReset()
+      })
+      await sleep(450) // shrink-out of the cleared bodies
+    }
+    await closeDrawer()
+    await ev(() => {
+      const e = window.__playground
+      e.setTheme('industrial')
+      e.setMode('interact')
+      e.resetCamera()
+      // Page-side helpers. Every deterministic sequence runs inside one evaluate: the
+      // page's own loop keeps stepping between calls.
+      const fx = {
+        body: (id) => e.debugSnapshot().bodies.find((b) => b.id === id) ?? null,
+        bodies: (ids) => {
+          const all = e.debugSnapshot().bodies
+          return ids.map((id) => all.find((b) => b.id === id) ?? null)
+        },
+        // Step physics up to and including the next heat tick (fire runs right after it).
+        tick: () => {
+          const t0 = e.heatTicks
+          for (let i = 0; i < 12 && e.heatTicks === t0; i++) e.debugAdvance(1 / 60)
+        },
+        ticks: (n) => {
+          for (let i = 0; i < n; i++) fx.tick()
+        },
+        // Light a wood cube at (x, z) and run it to its burn-out crumble.
+        crumble: (x, z) => {
+          const id = e.debugSpawnAt('cube', x, 0.475, z, 0, 'wood')
+          e.debugAdvance(0.5)
+          const lit = e.debugTorch(id)
+          const t0 = e.simTime
+          const found = () => e.debugSnapshot().fire.crumbles.find((c) => c.id === id)
+          while (!found() && e.simTime - t0 < 7) e.debugAdvance(1 / 60)
+          return { id, lit, embers: found()?.embers ?? [] }
+        },
+        // A burned-out, charred wood cube (burned with Destructible off).
+        charred: (x, z) => {
+          const was = e.debugSnapshot().destructible
+          e.setDestructible(false)
+          const id = e.debugSpawnAt('cube', x, 0.475, z, 0, 'wood')
+          e.debugAdvance(0.5)
+          e.debugTorch(id)
+          e.debugAdvance(6.2)
+          e.setDestructible(was)
+          return id
+        },
+        ignitionsOf: (id) => e.debugSnapshot().fire.ignitions.filter((g) => g.id === id),
+      }
+      window.__fx = fx
+    })
+
+    // ---- 1. Burning: pinned at T = 1 for 6 s, then the burn-out crumble into embers ----
+    await fresh()
+    const burn = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const id = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'wood')
+      e.debugAdvance(0.5)
+      const lit = e.debugTorch(id)
+      const t0 = e.simTime
+      e.debugAdvance(3)
+      const mid = fx.body(id)
+      let s = e.debugSnapshot()
+      while (!s.fire.crumbles.some((c) => c.id === id) && s.simTime - t0 < 8) {
+        e.debugAdvance(1 / 60)
+        s = e.debugSnapshot()
+      }
+      const c = s.fire.crumbles.find((x) => x.id === id)
+      const out = s.fire.burnOuts.find((b) => b.id === id)
+      return {
+        lit,
+        burnFor: out ? +(out.time - t0).toFixed(3) : null,
+        outcome: out?.outcome,
+        reason: c?.reason,
+        mid: { burning: mid.burning, temp: mid.temp, pin: mid.pin, glow: mid.fireGlow, char: +mid.char.toFixed(2) },
+        parentGone: !s.bodies.some((b) => b.id === id),
+        burningNow: s.fire.burning,
+        shards: (c?.embers ?? []).map((k) => {
+          const b = s.bodies.find((x) => x.id === k)
+          return b && { ember: b.isEmber, debris: b.isDebris, flammable: b.flammable, hasBurned: b.hasBurned, burning: b.burning, temp: b.temp, pin: b.pin, char: b.char, glow: b.fireGlow }
+        }),
+      }
+    })
+    check(
+      'fire: a lit body is held at T = 1 (pinned, glowing, darkening) and burns 6 s',
+      burn.lit === 'ignited' && burn.mid.burning && burn.mid.temp === 1 && burn.mid.pin === 1 && burn.mid.glow === 1 && burn.mid.char > 0.3 && burn.mid.char < 0.7 && Math.abs(burn.burnFor - 6) <= 0.1 && burn.outcome === 'crumble',
+      JSON.stringify({ lit: burn.lit, burnFor: burn.burnFor, mid: burn.mid, outcome: burn.outcome }),
+    )
+    check(
+      'fire 1: the burn-out crumble (shatter path) makes only embers: isEmber + isDebris, non-flammable, burned, T = 1 when made',
+      burn.reason === 'burn-out' && burn.parentGone && burn.burningNow === 0 && burn.shards.length >= 2 && burn.shards.every((b) => b && b.ember && b.debris && !b.flammable && b.hasBurned && !b.burning && b.temp >= 0.999 && b.pin === null && b.char === 1 && Math.abs(b.glow - 0.6 * b.temp) < 1e-9),
+      `${burn.shards.length} embers: ` + JSON.stringify(burn.shards[0]),
+    )
+
+    // ---- 2. An ember (cooling freely) on intact wood lights it after 1 s of exposure ----
+    await fresh()
+    const e2 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const w = e.debugSpawnAt('cube', 2.2, 0.475, 0, 0, 'wood')
+      const { embers } = fx.crumble(-2.2, 0)
+      const em = embers[0]
+      e.debugPlace(em, 2.2, 1.15, 0)
+      const placed = fx.body(em)
+      let first = null
+      let lit = null
+      const trace = []
+      for (let k = 0; k < 40 && lit === null; k++) {
+        fx.tick()
+        const [wb, eb] = fx.bodies([w, em])
+        if (!eb) break
+        trace.push([wb.exposureTicks, +eb.temp.toFixed(3)])
+        if (first === null && wb.exposureTicks > 0) first = k
+        if (wb.burning) lit = k
+      }
+      const g = fx.ignitionsOf(w)[0]
+      return { placedT: placed.temp, pin: placed.pin, first, lit, trace, cause: g?.cause, src: g?.sources.find((x) => x.id === em) ?? null, sources: g?.sources.length }
+    })
+    check(
+      'fire 2: an ember (natural cooling, no pin) against intact wood lights it after 1 s of exposure, still above T 0.4',
+      e2.placedT === 1 && e2.pin === null && e2.lit !== null && e2.lit - e2.first + 1 === 10 && e2.cause === 'spread' && e2.src && e2.src.kind === 'ember' && e2.src.temp > 0.4,
+      `exposed ${e2.lit === null ? '–' : e2.lit - e2.first + 1} ticks, ember T at ignition ${e2.src?.temp.toFixed(3)} · ` + JSON.stringify(e2.trace),
+    )
+
+    // ---- 3. Embers against embers or impact shards: debris never ignites ----
+    await fresh()
+    const e3 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const cold = e.debugSpawnAt('cube', 2.2, 0.475, 0, 0, 'wood')
+      const { embers } = fx.crumble(-2.2, 0)
+      // Shatter the cold wood now (fresh shards), let them land, then drop embers onto them.
+      const shards = e.debugShatter(cold)
+      e.debugAdvance(0.3)
+      const sb = fx.bodies(shards)
+      embers.slice(0, 2).forEach((id, i) => {
+        const t = sb[i % sb.length]
+        if (t) e.debugPlace(id, t.pos[0], t.pos[1] + 0.3, t.pos[2])
+      })
+      // ...and one ember dropped onto another, away from everything else.
+      e.debugPlace(embers[2], 0, 0.2, -2.4)
+      e.debugPlace(embers[3], 0, 0.55, -2.4)
+      const debris = [...shards, ...embers]
+      let emberEmber = 0
+      let emberShard = 0
+      let exposed = 0
+      for (let k = 0; k < 15; k++) {
+        fx.tick()
+        for (const id of embers) {
+          const c = e.debugContacts(id)
+          if (!c || e.getTemp(id) <= 0.4) continue
+          for (const o of c.touching) {
+            if (embers.includes(o)) emberEmber++
+            if (shards.includes(o)) emberShard++
+          }
+        }
+        for (const b of fx.bodies(debris)) if (b && (b.exposureTicks > 0 || b.burning || b.flammable)) exposed++
+      }
+      const s = e.debugSnapshot()
+      return { shards: shards.length, embers: embers.length, emberEmber, emberShard, exposed, spread: s.fire.ignitions.filter((g) => g.cause === 'spread').length, burning: s.fire.burning }
+    })
+    check(
+      'fire 3: an ember touching another ember or an impact shard never ignites it (no exposure, no fire)',
+      e3.shards >= 2 && e3.embers >= 3 && e3.emberEmber > 0 && e3.emberShard > 0 && e3.exposed === 0 && e3.spread === 0 && e3.burning === 0,
+      JSON.stringify(e3),
+    )
+
+    // ---- 4. Embers cool at 0.3/s, glow with T, and expire like any debris ----
+    await fresh()
+    const e4 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const cold = e.debugSpawnAt('cube', 2.2, 0.475, 2.2, 0, 'wood')
+      const { embers } = fx.crumble(-2.2, 0)
+      const shard = e.debugShatter(cold)[0]
+      const em = embers[0]
+      e.debugPlace(em, 2.6, 0.5, -2.6)
+      e.debugPlace(shard, -2.6, 0.5, 2.6)
+      e.setTemp(shard, 1)
+      fx.tick()
+      const a = fx.bodies([em, shard])
+      const glow = []
+      for (let k = 0; k < 10; k++) {
+        fx.tick()
+        const b = fx.body(em)
+        glow.push(Math.abs(b.fireGlow - 0.6 * b.temp))
+      }
+      const z = fx.bodies([em, shard])
+      return {
+        alone: e.debugContacts(em).touching.length + e.debugContacts(shard).touching.length,
+        ember: z[0].temp / a[0].temp,
+        shard: z[1].temp / a[1].temp,
+        glowErr: Math.max(...glow),
+        glowNow: z[0].fireGlow,
+      }
+    })
+    check(
+      'fire 4: an ember cools at 0.3/s (an impact shard at 0.05/s) and its glow tracks T',
+      e4.alone === 0 && Math.abs(e4.ember - Math.exp(-0.3)) < 1e-6 && Math.abs(e4.shard - Math.exp(-0.05)) < 1e-6 && e4.glowErr < 1e-9 && e4.glowNow > 0,
+      `over 1 s: ember ×${e4.ember.toFixed(4)} (e^-0.3 = ${Math.exp(-0.3).toFixed(4)}), shard ×${e4.shard.toFixed(4)} (e^-0.05 = ${Math.exp(-0.05).toFixed(4)}), glow error ${e4.glowErr}`,
+    )
+    // Zero-G: embers never come to rest, so only the 12 s lifetime cap ends them.
+    await fresh()
+    const life = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      e.setGravity(0)
+      const { embers } = fx.crumble(0, 0)
+      const born = new Map(fx.bodies(embers).map((b) => [b.id, b.bornAt]))
+      const last = new Map()
+      const t0 = e.simTime
+      while (e.simTime - t0 < 14) {
+        e.debugAdvance(0.25)
+        const alive = new Set(e.debugSnapshot().bodies.map((b) => b.id))
+        for (const id of embers) if (alive.has(id)) last.set(id, e.simTime)
+      }
+      e.setGravity(-9.81)
+      const lives = embers.map((id) => (last.get(id) ?? born.get(id)) - born.get(id))
+      return { n: embers.length, max: Math.max(...lives), min: Math.min(...lives), left: e.debugSnapshot().fire.embers }
+    })
+    check(
+      'fire 4: no ember outlives 12 s (Zero-G, where they never come to rest: the debris lifetime cap)',
+      life.n >= 2 && life.max <= 12 + 0.45 + 0.25 && life.left === 0,
+      `${life.n} embers lived ${life.min.toFixed(2)}–${life.max.toFixed(2)} s`,
+    )
+
+    // ---- 5. Cold wood broken by an impact: plain, non-flammable shards ----
+    await fresh()
+    const e5 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const id = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'wood')
+      e.debugAdvance(1) // the spawn landing is graced; this one isn't
+      e.debugPlace(id, 0, 2.5, 0)
+      e.debugSetVelocity(id, [0, -16, 0], null)
+      const before = e.debugSnapshot().bodies.length
+      for (let i = 0; i < 90 && fx.body(id); i++) e.debugAdvance(1 / 60)
+      const shards = e.debugSnapshot().bodies.filter((b) => b.isDebris).map((b) => b.id)
+      const look = fx.bodies(shards).map((b) => ({ ember: b.isEmber, flammable: b.flammable, hasBurned: b.hasBurned, char: b.char, glow: b.fireGlow }))
+      const torch = shards.map((k) => e.debugTorch(k))
+      // An ignition source that never goes out: metal held at T = 1. In Zero-G the shards
+      // are thrown back at it every second, which also keeps them from resting (and expiring).
+      e.setGravity(0)
+      const fire = e.debugSpawnAt('cube', 0, 2, 0, 0, 'metal')
+      e.pinTemp(fire, 1)
+      for (const k of shards) e.pinTemp(k, 1)
+      let bad = 0
+      let nearFire = 0
+      let aliveTicks = 0
+      for (let k = 0; k < 100; k++) {
+        if (k % 10 === 0) {
+          const f = fx.body(fire).pos
+          shards.forEach((id, i) => {
+            const a = (i / shards.length) * Math.PI * 2 + k
+            const d = [Math.cos(a), 0.4 * Math.sin(k + i), Math.sin(a)]
+            const n = Math.hypot(...d)
+            e.debugPlace(id, f[0] + (d[0] / n) * 1.1, f[1] + (d[1] / n) * 1.1, f[2] + (d[2] / n) * 1.1)
+            e.debugSetVelocity(id, [(-d[0] / n) * 1.5, (-d[1] / n) * 1.5, (-d[2] / n) * 1.5], null)
+          })
+          e.debugPlace(fire, 0, 2, 0)
+        }
+        fx.tick()
+        for (const b of fx.bodies(shards)) {
+          if (!b) continue
+          aliveTicks++
+          if (b.burning || b.exposureTicks > 0 || b.flammable || b.temp !== 1) bad++
+        }
+        const c = e.debugContacts(fire)
+        if (c && c.touching.some((o) => shards.includes(o))) nearFire++
+      }
+      const at10 = fx.bodies(shards).filter(Boolean).length
+      e.setGravity(-9.81)
+      const s = e.debugSnapshot()
+      return { parentGone: !s.bodies.some((b) => b.id === id), n: shards.length, before, look, torch, bad, nearFire, aliveTicks, at10, ignitions: s.fire.ignitions.filter((g) => shards.includes(g.id)).length }
+    })
+    check(
+      'fire 5: cold wood shattered by an impact makes plain shards: debris, not embers, never flammable',
+      e5.parentGone && e5.n >= 2 && e5.look.every((b) => !b.ember && !b.flammable && !b.hasBurned && b.char === 0 && b.glow === 0),
+      `${e5.n} shards: ` + JSON.stringify(e5.look[0]),
+    )
+    check(
+      'fire 5: a Torch tap on a shard does nothing, and pinTemp(1) for 10 s against a source (metal at T = 1) never ignites one',
+      e5.torch.every((r) => r === 'ignored') && e5.bad === 0 && e5.ignitions === 0 && e5.at10 === e5.n && e5.nearFire >= 10,
+      `torch ${[...new Set(e5.torch)]}, ${e5.at10}/${e5.n} shards alive at 10 s, ${e5.nearFire} ticks touching the hot metal, ${e5.aliveTicks} shard-ticks checked`,
+    )
+
+    // ---- 6. Burning wood broken by Nitro or a flick makes embers; a slice makes charred halves ----
+    await fresh()
+    const e6n = await ev(() => {
+      const e = window.__playground
+      const w = e.debugSpawnAt('cube', -1, 0.475, 0, 0, 'wood')
+      const n = e.debugSpawnAt('nitro', 0.2, 0.5, 0)
+      e.debugAdvance(0.6)
+      const lit = e.debugTorch(w)
+      e.debugAdvance(0.3)
+      e.debugDetonate(n)
+      const t0 = e.simTime
+      const found = () => e.debugSnapshot().fire.crumbles.find((c) => c.id === w)
+      while (!found() && e.simTime - t0 < 1) e.debugAdvance(1 / 60)
+      const c = found()
+      const s = e.debugSnapshot()
+      return { lit, reason: c?.reason, shards: (c?.embers ?? []).map((k) => s.bodies.find((b) => b.id === k)).map((b) => b && [b.isEmber, b.isDebris, b.flammable, b.temp]), burning: s.fire.burning, burnOuts: s.fire.burnOuts.length }
+    })
+    await fresh()
+    const e6f = await ev(() => {
+      const e = window.__playground
+      const w = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'wood')
+      e.debugAdvance(1)
+      const lit = e.debugTorch(w)
+      e.debugAdvance(0.3)
+      e.debugPlace(w, 0, 2.5, 0)
+      e.debugSetVelocity(w, [0, -16, 0], null)
+      const t0 = e.simTime
+      const found = () => e.debugSnapshot().fire.crumbles.find((c) => c.id === w)
+      while (!found() && e.simTime - t0 < 1.5) e.debugAdvance(1 / 60)
+      const c = found()
+      const s = e.debugSnapshot()
+      return { lit, reason: c?.reason, shards: (c?.embers ?? []).map((k) => s.bodies.find((b) => b.id === k)).map((b) => b && [b.isEmber, b.isDebris, b.flammable, b.temp]), burning: s.fire.burning }
+    })
+    const embersOk = (r) => r.lit === 'ignited' && r.reason === 'shatter' && r.shards.length >= 2 && r.shards.every((b) => b && b[0] && b[1] && !b[2] && b[3] >= 0.999) && r.burning === 0
+    check('fire 6: burning wood shattered by a Nitro blast breaks into embers', embersOk(e6n) && e6n.burnOuts === 0, JSON.stringify(e6n))
+    check('fire 6: burning wood shattered by a flick into the floor breaks into embers', embersOk(e6f), JSON.stringify(e6f))
+    await fresh()
+    const e6s = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const hot = e.debugSpawnAt('cube', -1.6, 0.475, 0, 0, 'wood')
+      const cold = e.debugSpawnAt('cube', 1.6, 0.475, 0, 0, 'wood')
+      e.debugAdvance(0.8)
+      e.debugTorch(hot)
+      e.debugAdvance(1)
+      const n0 = e.debugSnapshot().bodies.length
+      const halves = e.debugSlice(hot)
+      const cut = e.debugSlice(cold)
+      fx.ticks(20) // 2 s: the halves stay out
+      const s = e.debugSnapshot()
+      const pick = (ids) => (ids ?? []).map((k) => s.bodies.find((b) => b.id === k)).map((b) => b && { burning: b.burning, hasBurned: b.hasBurned, flammable: b.flammable, ember: b.isEmber, debris: b.isDebris, pin: b.pin, char: b.char })
+      return { n0, halves: pick(halves), cold: pick(cut), embers: s.fire.embers, burning: s.fire.burning, crumbles: s.fire.crumbles.length, ignitions: s.fire.ignitions.length }
+    })
+    check(
+      'fire 6: slicing burning wood makes two charred halves: not burning, unpinned, never relit, no embers',
+      e6s.halves.length === 2 && e6s.halves.every((b) => b && !b.burning && b.hasBurned && !b.flammable && !b.ember && !b.debris && b.pin === null && b.char === 1) && e6s.embers === 0 && e6s.burning === 0 && e6s.crumbles === 0 && e6s.ignitions === 1,
+      JSON.stringify(e6s),
+    )
+    check('fire 6: halves of unburned wood stay flammable', e6s.cold.length === 2 && e6s.cold.every((b) => b && b.flammable && !b.hasBurned && b.char === 0), JSON.stringify(e6s.cold))
+
+    // ---- 7. Loop test: one block lit in a dense 40-block wood pile, 60 s of sim ----
+    await fresh()
+    const pile = await ev(() => {
+      const e = window.__playground
+      e.setDestructible(false) // build the pile without breaking it
+      let seed = 7
+      const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+      const ids = []
+      for (let batch = 0; batch < 5; batch++) {
+        for (let i = 0; i < 8; i++) {
+          const gx = (i % 3) - 1
+          const gz = Math.floor(i / 3) - 1
+          ids.push(e.debugSpawnAt('cube', gx * 1.02 + (rnd() - 0.5) * 0.3, 2.2 + batch * 0.9 + (i % 2) * 1.1, gz * 1.02 + (rnd() - 0.5) * 0.3, rnd() * Math.PI, 'wood'))
+        }
+        e.debugAdvance(1.6)
+      }
+      e.debugAdvance(4)
+      e.setDestructible(true)
+      const deg = ids.map((id) => e.debugContacts(id)?.touching.length ?? -1)
+      const start = ids[deg.indexOf(Math.max(...deg))]
+      e.debugFireReset()
+      const lit = e.debugTorch(start)
+      return { n: e.debugSnapshot().bodies.length, pairs: deg.reduce((a, b) => a + b, 0) / 2, lit }
+    })
+    const runs = []
+    for (let k = 0; k < 12; k++) {
+      runs.push(
+        await ev(() => {
+          const e = window.__playground
+          const t = e.debugAdvanceTimed(5)
+          const s = e.debugSnapshot()
+          return { steps: t.steps, avg: t.avg, p95: t.p95, max: t.max, over16: t.over16, bodies: s.bodies.length, burning: s.fire.burning }
+        }),
+      )
+    }
+    const loop = await ev(() => {
+      const s = window.__playground.debugSnapshot()
+      const ids = s.fire.ignitions.map((g) => g.id)
+      return {
+        ignitions: ids.length,
+        twice: ids.length - new Set(ids).size,
+        debris: s.fire.ignitions.filter((g) => g.isDebris).length,
+        maxBurning: s.fire.maxBurning,
+        peak: s.fire.peakBodies,
+        deferredTicks: s.fire.deferredTicks,
+        refused: s.fire.refused,
+        crumbles: s.fire.crumbles.length,
+        embers: s.fire.crumbles.reduce((a, c) => a + c.embers.length, 0),
+        emberSpread: s.fire.ignitions.filter((g) => g.sources.some((x) => x.kind === 'ember')).length,
+        burning: s.fire.burning,
+      }
+    })
+    const steps = runs.reduce((a, r) => a + r.steps, 0)
+    const avgMs = runs.reduce((a, r) => a + r.avg * r.steps, 0) / steps
+    const p95 = Math.max(...runs.map((r) => r.p95))
+    const maxMs = Math.max(...runs.map((r) => r.max))
+    const over16 = runs.reduce((a, r) => a + r.over16, 0)
+    const outAt = runs.findIndex((r) => r.burning === 0)
+    check(
+      'fire 7: 40-block pile, 60 s: nobody burns twice, ≤ 24 burning, fire goes out, ≤ 150 bodies, no debris ignitions',
+      pile.n === 40 && pile.lit === 'ignited' && loop.twice === 0 && loop.maxBurning <= 24 && loop.burning === 0 && outAt >= 0 && loop.peak <= 150 && Math.max(...runs.map((r) => r.bodies)) <= 150 && loop.debris === 0 && loop.refused === 0 && loop.ignitions >= 30,
+      `${pile.pairs} contacts; ${loop.ignitions} burned (max ${loop.maxBurning} at once, deferred on ${loop.deferredTicks} ticks, ${loop.emberSpread} lit by embers), out by ${(outAt + 1) * 5} s; ${loop.crumbles} crumbles → ${loop.embers} embers; peak ${loop.peak} bodies`,
+    )
+    check(
+      'fire 7: the frame budget holds while it burns (physics step p95 < 16.7 ms)',
+      p95 < 1000 / 60 && over16 <= Math.ceil(steps * 0.01),
+      `${steps} steps: avg ${avgMs.toFixed(2)} ms, worst 5 s p95 ${p95.toFixed(2)} ms, max ${maxMs.toFixed(2)} ms, ${over16} over 16.7 ms`,
+    )
+    console.log(`BENCH fire pile: ${loop.ignitions} burned, peak ${loop.peak} bodies — step avg ${avgMs.toFixed(2)} ms · p95 ${p95.toFixed(2)} ms · max ${maxMs.toFixed(2)} ms`)
+
+    // ---- 8. Destructible off: chars in place, no embers, never relights ----
+    await fresh()
+    const e8 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      e.setDestructible(false)
+      const a = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'wood')
+      const b = e.debugSpawnAt('cube', 0.951, 0.475, 0, 0, 'wood') // touching
+      e.debugAdvance(1)
+      e.debugTorch(a)
+      const t0 = e.simTime
+      let charredAt = null
+      let aExposed = 0
+      let overlap = 0
+      for (let k = 0; k < 75; k++) {
+        fx.tick()
+        const [A, B] = fx.bodies([a, b])
+        if (charredAt === null && A.hasBurned) charredAt = e.simTime - t0
+        if (A.hasBurned && A.exposureTicks > 0) aExposed++
+        if (A.hasBurned && !A.burning && B.burning) overlap++ // charred A against burning B
+      }
+      const [A, B] = fx.bodies([a, b])
+      const s = e.debugSnapshot()
+      const out = s.fire.burnOuts.find((x) => x.id === a)
+      const torch = e.debugTorch(a)
+      return {
+        charredAt,
+        outcome: out?.outcome,
+        a: { burning: A.burning, hasBurned: A.hasBurned, flammable: A.flammable, pin: A.pin, temp: +A.temp.toFixed(3), char: A.char, debris: A.isDebris },
+        bLit: fx.ignitionsOf(b).length,
+        overlap,
+        aExposed,
+        aIgnitions: fx.ignitionsOf(a).length,
+        embers: s.fire.embers,
+        crumbles: s.fire.crumbles.length,
+        torch,
+        n: s.bodies.length,
+      }
+    })
+    check(
+      'fire 8: Destructible off: burned-out wood chars in place (dark, unpinned, cooling), no embers',
+      Math.abs(e8.charredAt - 6) <= 0.1 && e8.outcome === 'char' && !e8.a.burning && e8.a.hasBurned && e8.a.pin === null && e8.a.temp < 1 && e8.a.char === 1 && !e8.a.debris && e8.embers === 0 && e8.crumbles === 0 && e8.n === 2,
+      JSON.stringify(e8),
+    )
+    check('fire 8: charred wood can\'t relight (against its burning neighbour, then the Torch)', e8.bLit === 1 && e8.overlap >= 5 && e8.aExposed === 0 && e8.aIgnitions === 1 && e8.torch === 'ignored' && !e8.a.flammable, `${e8.overlap} ticks charred against the burning neighbour, exposure ticks ${e8.aExposed}, torch ${e8.torch}`)
+
+    // Looks: fixed warm colours in every theme, through shared uniforms (no recompiles).
+    const looks = await ev(async () => {
+      const e = window.__playground
+      const fx = window.__fx
+      e.clearAll()
+      e.debugAdvance(0.5)
+      const charred = fx.charred(1.3, 1)
+      const plain = e.debugSpawnAt('cube', -1.3, 0.475, 1, 0, 'wood')
+      const lit = e.debugSpawnAt('cube', 0, 0.475, 1, 0, 'wood')
+      e.debugAdvance(0.5)
+      e.debugTorch(lit)
+      e.setFrozen(true) // hold the scene still while the themes change
+      const out = []
+      for (const theme of ['industrial', 'neon', 'pastel', 'blueprint', 'industrial', 'neon', 'pastel', 'blueprint', 'industrial']) {
+        e.setTheme(theme)
+        await new Promise((r) => setTimeout(r, 120))
+        const s = e.debugSnapshot()
+        const at = (id) => s.bodies.find((b) => b.id === id)
+        const px = e.debugReadPixels([lit, charred, plain].map((id) => at(id).screen))
+        const r = (id) => e.debugBodyRender(id)
+        out.push({ theme, programs: s.programs, fire: e.debugElementLooks().fire, px, aMat: [r(lit).aMat, r(charred).aMat, r(plain).aMat] })
+      }
+      e.setFrozen(false)
+      return out
+    })
+    const firstLook = JSON.stringify(looks[0].fire)
+    const lum = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b
+    check(
+      'fire looks: burning glows warm, charred is dark, in every theme (fixed colours, no recompiles after the first round)',
+      looks.every((l) => JSON.stringify(l.fire) === firstLook && l.px[0][0] >= 200 && l.px[0][0] > l.px[0][2] + 90 && lum(l.px[1]) < 60 && lum(l.px[0]) > lum(l.px[2]) && l.aMat[0][1] === 1 && l.aMat[1][2] === 1 && l.aMat[2][1] === 0 && l.aMat[2][2] === 0) && looks[8].programs === looks[4].programs,
+      looks.map((l) => `${l.theme}: lit ${l.px[0].slice(0, 3)} charred ${l.px[1].slice(0, 3)} plain ${l.px[2].slice(0, 3)} (${l.programs} programs)`).join(' · '),
+    )
+    await page.screenshot({ path: path.join(OUT, '48-fire-looks.png') })
+
+    // ---- 9. Embers touching ice advance its melt ----
+    await fresh()
+    const e9 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const ice = e.debugSpawnAt('cube', 2.2, 0.475, 0, 0, 'ice')
+      const { embers } = fx.crumble(-2.2, 0)
+      const m0 = fx.body(ice).melt
+      embers.slice(0, 4).forEach((id, i) => e.debugPlace(id, 2.2 + ((i % 2) - 0.5) * 0.4, 1.15 + Math.floor(i / 2) * 0.35, ((i >> 1) - 0.5) * 0.3))
+      let peak = 0
+      let touching = 0
+      for (let k = 0; k < 20; k++) {
+        fx.tick()
+        peak = Math.max(peak, fx.body(ice).temp)
+        touching = Math.max(touching, e.debugContacts(ice).touching.filter((o) => embers.includes(o)).length)
+      }
+      const b = fx.body(ice)
+      return { m0, melt: b.melt, peak, touching, meltLog: e.debugSnapshot().heat.meltLog.length }
+    })
+    check('fire 9: embers resting on ice heat it past the melt threshold and advance its melt', e9.m0 === 0 && e9.touching >= 2 && e9.peak > 0.4 && e9.melt > 0, JSON.stringify(e9))
+
+    // ---- 10. Save / load: charred stays charred; burning saves as charred ----
+    await fresh()
+    const e10 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const charred = fx.charred(-2.2, 0)
+      const lit = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'wood')
+      const plain = e.debugSpawnAt('cube', 2.2, 0.475, 0, 0, 'wood')
+      fx.crumble(0, 2.4) // embers lying about: debris isn't saved
+      e.debugAdvance(0.2)
+      e.debugTorch(lit)
+      e.debugAdvance(0.3)
+      const s = e.debugSnapshot()
+      const scene = JSON.parse(JSON.stringify(e.serializeScene()))
+      const n = e.loadScene(scene)
+      e.setFrozen(false)
+      fx.ticks(15)
+      const s2 = e.debugSnapshot()
+      const back = s2.bodies.map((b) => ({ hasBurned: b.hasBurned, burning: b.burning, flammable: b.flammable, pin: b.pin, char: b.char, x: Math.round(b.pos[0]) }))
+      const order = back.map((b) => b.x)
+      const ids = s2.bodies.map((b) => b.id)
+      const torch = ids.map((id) => e.debugTorch(id))
+      return { before: { embers: s.fire.embers, burning: s.fire.burning }, saved: scene.bodies.map((b) => b.hasBurned === true), n, back, order, torch, burningAfter: s2.fire.burning, embersAfter: s2.fire.embers }
+    })
+    check(
+      'fire 10: save / load keeps charred wood charred (non-flammable); a body burning at save time loads charred; debris stays out',
+      e10.before.embers > 0 && e10.before.burning === 1 && e10.saved.join() === 'true,true,false' && e10.n === 3 && e10.order.join() === '-2,0,2' && e10.back[0].hasBurned && e10.back[1].hasBurned && e10.back.slice(0, 2).every((b) => !b.burning && !b.flammable && b.pin === null && b.char === 1) && e10.back[2].flammable && !e10.back[2].hasBurned && e10.burningAfter === 0 && e10.embersAfter === 0 && e10.torch.join() === 'ignored,ignored,ignited',
+      JSON.stringify(e10),
+    )
+
+    // ---- 11. The Torch, with real taps ----
+    await fresh()
+    const row = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const charred = fx.charred(-1.6, -1.2)
+      const ids = { wood: 0, metal: 0, ice: 0, standard: 0 }
+      ;['wood', 'metal', 'ice', 'standard'].forEach((el, i) => (ids[el] = e.debugSpawnAt('cube', -2.4 + i * 1.6, 0.475, 1.2, 0, el)))
+      ids.cold = e.debugSpawnAt('cube', 1.6, 0.475, -1.2, 0, 'wood')
+      e.debugAdvance(1)
+      ids.charred = charred
+      return ids
+    })
+    // A real tap on a body; returns the Torch's new log entry (null if it logged nothing)
+    // and the body's temperature right after.
+    const tapBody = async (id) => {
+      const b = await ev((id) => window.__fx.body(id), id)
+      if (!b) return null
+      const n0 = await ev(() => window.__playground.debugSnapshot().fire.torch.length)
+      await touch('touchStart', b.screen[0], b.screen[1])
+      await sleep(40)
+      await touch('touchEnd', 0, 0)
+      await sleep(120)
+      return ev(
+        ([id, n0]) => {
+          const s = window.__playground.debugSnapshot()
+          const entry = s.fire.torch.length > n0 ? s.fire.torch[s.fire.torch.length - 1] : null
+          const b = s.bodies.find((x) => x.id === id)
+          return entry && { ...entry, temp: b ? b.temp : null, pin: b ? b.pin : null }
+        },
+        [id, n0],
+      )
+    }
+    await openDrawer('tools')
+    const toggle0 = await page.evaluate(() => {
+      const t = document.querySelector('[data-testid="torch-toggle"]')
+      return t && { checked: t.getAttribute('aria-checked'), disabled: t.disabled, role: t.getAttribute('role') }
+    })
+    await page.tap('[data-testid="torch-toggle"]')
+    await sleep(400)
+    const armed = await ev(() => ({
+      armed: window.__playground.debugSnapshot().fire.torchArmed,
+      drawer: document.querySelector('#settings-drawer')?.getAttribute('aria-hidden'),
+      flame: !!document.querySelector('button[aria-label="Tools drawer"][data-torch]'),
+      deckChecked: [...document.querySelectorAll('[role="radio"][aria-checked="true"]')].map((r) => r.getAttribute('aria-label')),
+      toast: document.querySelector('[role="status"]')?.innerText ?? null,
+    }))
+    check(
+      'fire 11: the Torch arms from the Tools drawer (drawer closes, flame on the Tools button, no deck tool checked)',
+      toggle0 && toggle0.checked === 'false' && toggle0.role === 'switch' && !toggle0.disabled && armed.armed && armed.drawer === 'true' && armed.flame && armed.deckChecked.every((l) => !/grab|camera|slice/i.test(l)) && /Torch/.test(armed.toast || ''),
+      JSON.stringify({ toggle0, armed }),
+    )
+    const cam0 = (await snap()).camera
+    const taps = {}
+    for (const k of ['wood', 'metal', 'ice', 'standard']) taps[k] = await tapBody(row[k])
+    taps.woodAgain = await tapBody(row.wood)
+    taps.charred = await tapBody(row.charred)
+    // Debris: shatter cold wood now (shards expire once they rest), let it land, tap the pieces.
+    row.shards = await ev((id) => window.__playground.debugShatter(id), row.cold)
+    await sleep(500)
+    const shardHit = []
+    for (const id of row.shards) {
+      const r = await tapBody(id)
+      if (r) shardHit.push(r)
+    }
+    const after11 = await ev((row) => {
+      const e = window.__playground
+      const s = e.debugSnapshot()
+      const at = (id) => s.bodies.find((b) => b.id === id)
+      return {
+        wood: at(row.wood).burning,
+        temps: ['metal', 'ice', 'standard'].map((k) => [k, +at(row[k]).temp.toFixed(2), at(row[k]).pin]),
+        charred: at(row.charred).burning,
+        dragging: s.dragging,
+        camera: s.camera,
+        controls: s.controlsEnabled,
+        burning: s.fire.burning,
+        ignitions: s.fire.ignitions.map((g) => g.id),
+      }
+    }, row)
+    const shardResults = shardHit.filter((r) => row.shards.includes(r.id))
+    check(
+      'fire 11: Torch taps: wood ignites; metal, ice and standard go to T = 1 (not pinned)',
+      taps.wood?.result === 'ignited' && taps.wood.id === row.wood && after11.wood && ['metal', 'ice', 'standard'].every((k) => taps[k]?.result === 'heated' && taps[k].id === row[k] && taps[k].temp >= 0.97 && taps[k].pin === null),
+      JSON.stringify(taps),
+    )
+    check(
+      'fire 11: Torch taps on burning wood, charred wood and debris do nothing (and nothing is grabbed or orbited)',
+      taps.woodAgain?.result === 'ignored' && taps.charred?.result === 'ignored' && taps.charred.id === row.charred && !after11.charred && shardResults.length >= 1 && shardResults.every((r) => r.result === 'ignored') && after11.ignitions.filter((id) => id !== row.charred).join() === String(row.wood) && after11.ignitions.filter((id) => id === row.charred).length === 1 && !after11.dragging && JSON.stringify(after11.camera) === JSON.stringify(cam0),
+      JSON.stringify({ woodAgain: taps.woodAgain?.result, charred: taps.charred?.result, shards: `${shardResults.length}/${row.shards.length} hit: ${[...new Set(shardResults.map((r) => r.result))]}`, ignitions: after11.ignitions, camera: JSON.stringify(after11.camera) === JSON.stringify(cam0) }),
+    )
+    // Frozen: the Torch does nothing, and the switch can't be armed.
+    const frozenTap = await (async () => {
+      const wood2 = await ev(() => {
+        const e = window.__playground
+        const id = e.debugSpawnAt('cube', 2.4, 0.475, -1.2, 0, 'wood')
+        e.debugAdvance(0.6)
+        e.setFrozen(true)
+        return id
+      })
+      await sleep(200)
+      const r = await tapBody(wood2)
+      await openDrawer('tools')
+      const t = await page.evaluate(() => {
+        const el = document.querySelector('[data-testid="torch-toggle"]')
+        return el && { disabled: el.disabled, checked: el.getAttribute('aria-checked'), aside: el.closest('#settings-drawer').innerText.includes('Unfreeze to use it') }
+      })
+      await closeDrawer()
+      const burning = await ev((id) => window.__fx.body(id).burning, wood2)
+      await ev(() => window.__playground.setFrozen(false))
+      await sleep(200)
+      return { r, t, burning }
+    })()
+    check('fire 11: while frozen a Torch tap does nothing and the switch is disabled', (frozenTap.r === null || frozenTap.r.result === 'unavailable') && !frozenTap.burning && frozenTap.t && frozenTap.t.disabled && frozenTap.t.aside, JSON.stringify(frozenTap))
+    // Puzzle mode: no Torch at all.
+    await page.tap('button[aria-label="Puzzle mode"]')
+    await sleep(500)
+    await openDrawer('tools')
+    const pzTorch = await ev(() => {
+      const e = window.__playground
+      const s = e.debugSnapshot()
+      const block = s.bodies.find((b) => b.role === 'block')
+      return {
+        toggle: document.querySelectorAll('[data-testid="torch-toggle"]').length,
+        snapshot: document.querySelectorAll('button[aria-label="Take snapshot"]').length,
+        armed: s.fire.torchArmed,
+        mode: s.mode,
+        torch: block ? e.debugTorch(block.id) : null,
+        burning: s.fire.burning,
+      }
+    })
+    await closeDrawer()
+    await page.tap('button[aria-label="Exit puzzle"]')
+    await sleep(500)
+    const backTorch = await ev(() => ({ armed: window.__playground.debugSnapshot().fire.torchArmed, flame: !!document.querySelector('button[aria-label="Tools drawer"][data-torch]') }))
+    check(
+      'fire 11: in Puzzle mode the Torch is hidden and does nothing; back in the sandbox it stays put away',
+      pzTorch.toggle === 0 && pzTorch.snapshot === 1 && !pzTorch.armed && pzTorch.mode !== 'torch' && pzTorch.torch === 'unavailable' && pzTorch.burning === 0 && !backTorch.armed && !backTorch.flame,
+      JSON.stringify({ pzTorch, backTorch }),
+    )
+
+    // ---- 12. The Torch at the cap: nothing ignites, nothing is queued ----
+    await fresh()
+    const e12 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      e.setDestructible(false) // char in place: no embers to land on the spare block
+      const ids = []
+      for (let i = 0; i < 25; i++) ids.push(e.debugSpawnAt('cube', ((i % 5) - 2) * 1.5, 0.475, (Math.floor(i / 5) - 2) * 1.5, 0, 'wood'))
+      e.debugAdvance(1)
+      const lit = ids.slice(0, 24).map((id) => e.debugTorch(id))
+      const spare = ids[24]
+      const r = e.debugTorch(spare)
+      let touched = 0
+      let lateBurn = false
+      for (let k = 0; k < 70; k++) {
+        fx.tick()
+        const b = fx.body(spare)
+        if (b.burning) lateBurn = true
+        if (b.exposureTicks > 0) touched++
+      }
+      const s = e.debugSnapshot()
+      return { lit: [...new Set(lit)], r, burningNow: s.fire.burning, charred: s.bodies.filter((b) => b.hasBurned).length, lateBurn, touched, spareIgnitions: fx.ignitionsOf(spare).length, maxBurning: s.fire.maxBurning, again: e.debugTorch(spare) }
+    })
+    check(
+      'fire 12: with 24 burning a Torch tap on wood does nothing and isn\'t queued (still unlit after the others burn out)',
+      e12.lit.join() === 'ignited' && e12.r === 'capped' && e12.maxBurning === 24 && !e12.lateBurn && e12.touched === 0 && e12.spareIgnitions === 0 && e12.charred === 24 && e12.burningNow === 0 && e12.again === 'ignited',
+      JSON.stringify(e12),
+    )
+
+    // ---- 13. Hot metal (T > 0.7) lights wood after 1 s of exposure ----
+    await fresh()
+    const e13 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const w = e.debugSpawnAt('cube', -1.6, 0.475, 0, 0, 'wood')
+      const m = e.debugSpawnAt('cube', -1.6, 1.426, 0, 0, 'metal')
+      const w2 = e.debugSpawnAt('cube', 1.6, 0.475, 0, 0, 'wood')
+      const m2 = e.debugSpawnAt('cube', 1.6, 1.426, 0, 0, 'metal')
+      e.debugAdvance(1)
+      e.pinTemp(m, 0.72)
+      e.pinTemp(m2, 0.68) // at or below 0.7: not a source
+      let first = null
+      let lit = null
+      for (let k = 0; k < 40; k++) {
+        fx.tick()
+        const [a] = fx.bodies([w])
+        if (first === null && a.exposureTicks > 0) first = k
+        if (lit === null && a.burning) lit = k
+      }
+      const b2 = fx.body(w2)
+      const g = fx.ignitionsOf(w)[0]
+      return { first, lit, src: g?.sources.find((x) => x.id === m) ?? null, cause: g?.cause, cool: { burning: b2.burning, exposure: b2.exposureTicks, touching: e.debugContacts(w2).touching.includes(m2) } }
+    })
+    check(
+      'fire 13: metal held above 0.7 lights the wood it touches after 1 s of exposure (0.68 never does)',
+      e13.first === 0 && e13.lit === 9 && e13.cause === 'spread' && e13.src?.kind === 'metal' && e13.src.temp === 0.72 && !e13.cool.burning && e13.cool.exposure === 0 && e13.cool.touching,
+      JSON.stringify(e13),
+    )
+
+    // ---- 14. The exposure timer survives 2-tick contact gaps and resets after 3 ----
+    await fresh()
+    const e14 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const run = (x, gap) => {
+        const w = e.debugSpawnAt('cube', x, 0.475, 0, 0, 'wood')
+        const m = e.debugSpawnAt('cube', x, 0.475, 2.6, 0, 'metal')
+        e.debugAdvance(1)
+        e.pinTemp(m, 1)
+        fx.tick()
+        const on = () => e.debugPlace(m, x, 1.426, 0)
+        const off = () => e.debugPlace(m, x, 0.475, 2.6)
+        const log = []
+        const note = (tag) => {
+          const b = fx.body(w)
+          log.push(`${tag}:${b.exposureTicks}/${b.exposureGap}${b.burning ? '🔥' : ''}`)
+        }
+        on()
+        for (let k = 0; k < 5; k++) fx.tick()
+        note('on5')
+        off()
+        for (let k = 0; k < gap; k++) {
+          fx.tick()
+          note('off')
+        }
+        on()
+        let litAfter = null
+        for (let k = 1; k <= 12 && litAfter === null; k++) {
+          fx.tick()
+          if (fx.body(w).burning) litAfter = k
+        }
+        note('end')
+        return { litAfter, log: log.join(' ') }
+      }
+      return { two: run(-1.6, 2), three: run(1.6, 3) }
+    })
+    check(
+      'fire 14: the exposure timer survives a 2-tick contact gap (5 + 5 ticks lights it) and resets after 3 (needs 10 more)',
+      e14.two.litAfter === 5 && e14.three.litAfter === 10 && /off:5\/2/.test(e14.two.log) && /off:0\/0$|off:0\/0 /.test(e14.three.log),
+      JSON.stringify(e14),
+    )
+
+    // ---- 15. A deferred spread ignition fires once a slot frees up ----
+    await fresh()
+    const e15 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      e.setDestructible(false)
+      const ids = []
+      for (let i = 0; i < 24; i++) ids.push(e.debugSpawnAt('cube', ((i % 5) - 2) * 1.5, 0.475, (Math.floor(i / 5) - 2) * 1.5, 0, 'wood'))
+      const x = e.debugSpawnAt('cube', 3, 0.475, 3, 0, 'wood')
+      const m = e.debugSpawnAt('cube', 3, 1.426, 3, 0, 'metal')
+      e.debugAdvance(1)
+      e.debugTorch(ids[0])
+      fx.ticks(5)
+      ids.slice(1).forEach((id) => e.debugTorch(id)) // 24 burning, the first 0.5 s ahead
+      e.pinTemp(m, 1)
+      let readyAt = null
+      let deferred = 0
+      let litAt = null
+      let maxB = 0
+      const t0 = e.simTime
+      for (let k = 0; k < 80 && litAt === null; k++) {
+        fx.tick()
+        const s = e.debugSnapshot()
+        const b = s.bodies.find((o) => o.id === x)
+        maxB = Math.max(maxB, s.fire.burning)
+        if (readyAt === null && b.exposureTicks >= 10) readyAt = e.simTime - t0
+        if (!b.burning && b.exposureTicks >= 10 && s.fire.last.deferred > 0) deferred++
+        if (b.burning) litAt = e.simTime - t0
+      }
+      const s = e.debugSnapshot()
+      const firstOut = s.fire.burnOuts.find((o) => o.id === ids[0])
+      const g = fx.ignitionsOf(x)[0]
+      return { readyAt, deferred, litAt, firstOutAt: firstOut ? firstOut.time - t0 : null, burningAfter: g?.burningAfter, cause: g?.cause, maxB, burning: s.fire.burning }
+    })
+    check(
+      'fire 15: a spread ignition over the cap waits (retried each tick) and fires the tick a slot frees up',
+      e15.readyAt !== null && e15.readyAt <= 1.05 && e15.deferred >= 40 && e15.litAt !== null && Math.abs(e15.litAt - e15.firstOutAt) < 1e-9 && e15.cause === 'spread' && e15.burningAfter === 24 && e15.maxB === 24,
+      JSON.stringify(e15),
+    )
+
+    // ---- 16. Igniting sleeping wood wakes nothing (the crumble later does) ----
+    await fresh()
+    const e16 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const a = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'wood')
+      const b = e.debugSpawnAt('cube', 0, 1.426, 0, 0, 'wood')
+      const c = e.debugSpawnAt('cube', 0.951, 0.475, 0, 0, 'wood')
+      const m = e.debugSpawnAt('cube', -0.951, 0.475, 0, 0, 'metal')
+      const all = [a, b, c, m]
+      let settle = 0
+      while (settle < 15 && fx.bodies(all).some((o) => !o.sleeping)) {
+        e.debugAdvance(1)
+        settle++
+      }
+      const asleep0 = fx.bodies(all).every((o) => o.sleeping)
+      e.debugTorch(a)
+      const right = fx.bodies(all).map((o) => o.sleeping)
+      let woke = 0
+      for (let k = 0; k < 55; k++) {
+        fx.tick()
+        if (fx.bodies(all).some((o) => !o.sleeping)) woke++
+      }
+      const s = e.debugSnapshot()
+      const ign = s.fire.ignitions.map((g) => [g.id === a ? 'a' : g.id === b ? 'b' : g.id === c ? 'c' : g.id, g.sleeping])
+      // The burn-out crumble goes through the shatter path, which wakes its neighbours.
+      while (!e.debugSnapshot().fire.crumbles.some((x) => x.id === a) && settle++ < 600) e.debugAdvance(1 / 60)
+      e.debugAdvance(2 / 60)
+      const after = fx.bodies([b, c, m]).map((o) => o && o.sleeping)
+      return { asleep0, right, woke, ign, metalT: +fx.body(m)?.temp.toFixed(2), after }
+    })
+    check(
+      'fire 16: lighting sleeping wood wakes neither it nor its neighbours; the fire spreads through the sleeping stack',
+      e16.asleep0 && e16.right.every(Boolean) && e16.woke === 0 && e16.ign.length === 3 && e16.ign.every(([, sl]) => sl) && e16.metalT > 0,
+      JSON.stringify(e16),
+    )
+    check('fire 16: the burn-out crumble then wakes its neighbours (the shatter path)', e16.after.filter((x) => x === false).length >= 2, JSON.stringify(e16.after))
+
+    // ---- 17. Crumble at the body cap with zero fragments removes the body ----
+    await fresh()
+    const e17 = await ev(() => {
+      const e = window.__playground
+      e.setDestructible(false)
+      const kinds = ['cube', 'sphere', 'cylinder']
+      let wood = -1
+      for (let i = 0; i < 150; i++) {
+        const id = e.debugSpawnAt(kinds[i % 3], ((i % 6) - 2.5) * 1.0, 0.6 + Math.floor(i / 30) * 1.0, ((Math.floor(i / 6) % 5) - 2) * 1.0, 0, i === 0 ? 'wood' : 'standard')
+        if (i === 0) wood = id
+      }
+      e.debugAdvance(2)
+      e.setDestructible(true)
+      e.debugBlockRecycling(true) // every slot held: the shatter cap yields no fragments
+      const n0 = e.debugSnapshot().bodies.length
+      e.debugTorch(wood)
+      const t0 = e.simTime
+      while (!e.debugSnapshot().fire.crumbles.some((c) => c.id === wood) && e.simTime - t0 < 7) e.debugAdvance(1 / 60)
+      e.debugAdvance(0.1)
+      const s = e.debugSnapshot()
+      e.debugBlockRecycling(false)
+      const c = s.fire.crumbles.find((x) => x.id === wood)
+      return { n0, n: s.bodies.length, crumble: c && { reason: c.reason, embers: c.embers.length }, gone: !s.bodies.some((b) => b.id === wood), burning: s.fire.burning, embers: s.fire.embers, debris: s.bodies.filter((b) => b.isDebris).length }
+    })
+    check(
+      'fire 17: a burn-out crumble at the 150-body cap that gets zero fragments removes the body',
+      e17.n0 === 150 && e17.crumble?.reason === 'burn-out' && e17.crumble.embers === 0 && e17.gone && e17.n === 149 && e17.burning === 0 && e17.embers === 0 && e17.debris === 0,
+      JSON.stringify(e17),
+    )
+
+    // ---- 18. Freeze pauses every fire timer; Clear All removes fires and embers ----
+    await fresh()
+    const e18 = await ev(async () => {
+      const e = window.__playground
+      const fx = window.__fx
+      const { embers } = fx.crumble(-2.4, 0)
+      const lit = e.debugSpawnAt('cube', 0, 0.475, -2, 0, 'wood')
+      const w = e.debugSpawnAt('cube', 2.4, 0.475, 0, 0, 'wood')
+      const m = e.debugSpawnAt('cube', 2.4, 1.426, 0, 0, 'metal')
+      e.debugAdvance(0.4)
+      e.debugTorch(lit)
+      e.pinTemp(m, 1)
+      fx.ticks(4)
+      const read = () => {
+        const s = e.debugSnapshot()
+        const at = (id) => s.bodies.find((b) => b.id === id)
+        return { burn: at(lit).burnTicks, exposure: at(w).exposureTicks, embers: embers.map((id) => at(id)?.temp ?? null).filter((t) => t !== null) }
+      }
+      const before = read()
+      e.setFrozen(true)
+      await new Promise((r) => setTimeout(r, 1000)) // real time passes while frozen
+      e.debugAdvance(0.5) // so does forced stepping
+      const frozen = read()
+      e.setFrozen(false)
+      fx.ticks(3)
+      const thawed = read()
+      return { before, frozen, thawed }
+    })
+    const sameEmbers = e18.frozen.embers.length > 0 && e18.frozen.embers.every((t, i) => t === e18.before.embers[i])
+    check(
+      'fire 18: Freeze pauses burn, exposure and ember cooling; they resume on unfreeze',
+      e18.before.burn === 4 && e18.before.exposure === 4 && e18.frozen.burn === 4 && e18.frozen.exposure === 4 && sameEmbers && e18.thawed.burn === 7 && e18.thawed.exposure === 7 && e18.thawed.embers.every((t, i) => t < e18.frozen.embers[i]),
+      JSON.stringify(e18),
+    )
+    const e18c = await ev(async () => {
+      const e = window.__playground
+      const s0 = e.debugSnapshot()
+      e.clearAll()
+      e.debugAdvance(0.6)
+      await new Promise((r) => setTimeout(r, 500))
+      const s = e.debugSnapshot()
+      const id = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'wood')
+      const b = e.debugSnapshot().bodies.find((x) => x.id === id)
+      return { had: { burning: s0.fire.burning, embers: s0.fire.embers }, bodies: s.bodies.length, burning: s.fire.burning, embers: s.fire.embers, ignitions: s.fire.ignitions.length, crumbles: s.fire.crumbles.length, fresh: [b.flammable, b.burning, b.hasBurned, b.char, b.fireGlow] }
+    })
+    check(
+      'fire 18: Clear All removes every fire and ember (new wood starts fresh)',
+      e18c.had.burning === 1 && e18c.had.embers > 0 && e18c.bodies === 0 && e18c.burning === 0 && e18c.embers === 0 && e18c.ignitions === 0 && e18c.crumbles === 0 && e18c.fresh.join() === 'true,false,false,0,0',
+      JSON.stringify(e18c),
+    )
+
+    // ---- 19. Puzzle levels play exactly as before (fire stashed as charred, restored on exit) ----
+    await fresh()
+    const e19 = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      const charred = fx.charred(-2.4, -1)
+      const lit = e.debugSpawnAt('cube', 0, 0.475, -1, 0, 'wood')
+      const plain = e.debugSpawnAt('cube', 2.4, 0.475, -1, 0, 'wood')
+      fx.crumble(0, 2.2)
+      e.debugAdvance(0.1)
+      e.debugTorch(lit)
+      e.debugAdvance(0.5)
+      const s0 = e.debugSnapshot()
+      e.enterPuzzle(0)
+      const ticks0 = e.debugSnapshot().heat.ticks
+      const shots = []
+      for (const [level, power, yaw] of [[0, 0.82, 0], [0, 0.3, 0], [1, 0.69, 0], [2, 0.74, 12], [2, 0.65, 0], [2, 0.3, 0]]) {
+        e.setPuzzleLevel(level)
+        e.resetPuzzle()
+        e.debugAdvance(0.2)
+        const d0 = e.debugSnapshot().detonations.length
+        e.debugFire(power, yaw)
+        let s = e.debugSnapshot()
+        for (let t = 0; t < 12 && !s.puzzle.result; t += 0.25) {
+          e.debugAdvance(0.25)
+          s = e.debugSnapshot()
+        }
+        shots.push({ level, result: s.puzzle.result, blasts: s.detonations.length - d0, burning: s.fire.burning, embers: s.fire.embers, wood: s.bodies.filter((b) => b.element === 'wood').length })
+      }
+      const sp = e.debugSnapshot()
+      const torch = e.debugTorch(sp.bodies.find((b) => b.role === 'block' || b.role === 'target').id)
+      const ticksDuring = sp.heat.ticks - ticks0
+      e.setPuzzleLevel(0)
+      e.exitPuzzle()
+      e.setFrozen(false)
+      const back = e.debugSnapshot().bodies.map((b) => ({ x: Math.round(b.pos[0]), hasBurned: b.hasBurned, burning: b.burning, flammable: b.flammable, debris: b.isDebris }))
+      return { had: { burning: s0.fire.burning, embers: s0.fire.embers }, shots, torch, ticksDuring, back, ids: [charred, lit, plain] }
+    })
+    const want19 = [['won', 0], ['lost', 0], ['won', 0], ['won', 1], ['won', 0], ['lost', 0]]
+    check(
+      'fire 19: Puzzle levels play exactly as before (scripted wins and losses on L1–L3), with no fire, heat ticks or Torch',
+      e19.had.burning === 1 && e19.had.embers > 0 && e19.shots.every((s, i) => s.result === want19[i][0] && (want19[i][1] ? s.blasts >= 1 : true) && s.burning === 0 && s.embers === 0 && s.wood === 0) && e19.torch === 'unavailable' && e19.ticksDuring === 0,
+      JSON.stringify(e19.shots.map((s) => `L${s.level + 1} ${s.result}${s.blasts ? ' (blast)' : ''}`)),
+    )
+    check(
+      'fire 19: exiting Puzzle restores the sandbox: the burning block comes back charred, the rest as they were, no embers',
+      e19.back.length === 3 && e19.back.map((b) => b.x).join() === '-2,0,2' && e19.back[0].hasBurned && e19.back[1].hasBurned && !e19.back[1].burning && !e19.back[1].flammable && e19.back[2].flammable && e19.back.every((b) => !b.debris),
+      JSON.stringify(e19.back),
+    )
+
+    await ev(() => {
+      const e = window.__playground
+      e.setDestructible(true)
+      e.clearAll()
+    })
+    await sleep(400)
+  }
+
   // ---- Pass 4A-1 layout: material chip and picker at 360×740 and 740×360 ----
   for (const vp of [
     { name: '360x740 portrait', width: 360, height: 740 },
@@ -2187,6 +3210,85 @@ let crashState = null
     }))
     check(`materials layout: picking Metal there spawns metal at ${vp.name}`, made.chip === 'metal' && !made.sheet && made.bodies.join() === 'sphere/metal' && p4Errors.length === 0, JSON.stringify(made) + p4Errors.join(' | '))
     await ctx4.close()
+  }
+
+  // ---- Pass 4A-2a layout (fire 20): the Torch in the Tools drawer at 360×740 and 740×360 ----
+  for (const vp of [
+    { name: '360x740 portrait', width: 360, height: 740 },
+    { name: '740x360 landscape', width: 740, height: 360 },
+  ]) {
+    const ctx5 = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, deviceScaleFactor: 2, isMobile: true, hasTouch: true })
+    const p5 = await ctx5.newPage()
+    const p5Errors = []
+    p5.on('pageerror', (e) => p5Errors.push(String(e)))
+    await p5.goto(URL)
+    await p5.waitForFunction(() => !!window.__playground, null, { timeout: 60000 })
+    await sleep(600)
+    await p5.tap('button[aria-label="Tools drawer"]')
+    await sleep(450)
+    const drawer = await p5.evaluate(() => {
+      const d = document.querySelector('#settings-drawer').getBoundingClientRect()
+      const t = document.querySelector('[data-testid="torch-toggle"]')
+      const snap = document.querySelector('button[aria-label="Take snapshot"]')
+      const a = t.getBoundingClientRect()
+      const b = snap.getBoundingClientRect()
+      const head = [...document.querySelectorAll('#settings-drawer *')].find((el) => el.children.length === 0 && el.textContent === 'Lights wood · heats metal and ice')
+      return {
+        oneRow: Math.abs(a.top - b.top) < 1,
+        sizes: [a.width, a.height, b.width, b.height].map(Math.round),
+        inside: [a, b].every((r) => r.left >= d.left && r.right <= d.right && r.top >= 0 && r.bottom <= window.innerHeight),
+        clipped: [t, snap].some((el) => [...el.querySelectorAll('span')].some((sp) => sp.scrollWidth > sp.clientWidth + 1)),
+        aside: head ? { clipped: head.scrollWidth > head.clientWidth + 1, right: head.getBoundingClientRect().right <= d.right } : null,
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      }
+    })
+    check(
+      `fire 20 layout: Torch switch and Snapshot share one row in the Tools drawer, unclipped, at ${vp.name}`,
+      drawer.oneRow && drawer.sizes[1] >= 44 && drawer.sizes[3] >= 44 && drawer.sizes[0] >= 100 && drawer.inside && !drawer.clipped && drawer.aside && !drawer.aside.clipped && drawer.aside.right && !drawer.overflowX,
+      JSON.stringify(drawer),
+    )
+    await p5.screenshot({ path: path.join(OUT, `49-torch-drawer-${vp.width}x${vp.height}.png`) })
+    await p5.tap('[data-testid="torch-toggle"]')
+    await sleep(500)
+    const id = await p5.evaluate(() => {
+      const e = window.__playground
+      const id = e.debugSpawnAt('cube', 0, 0.475, 0.6, 0, 'wood')
+      e.debugAdvance(0.6)
+      return id
+    })
+    await sleep(300)
+    const armed = await p5.evaluate(() => {
+      const tools = document.querySelector('button[aria-label="Tools drawer"]')
+      const deck = tools.closest('.hud-panel').getBoundingClientRect()
+      const hud = document.querySelector('header .hud-panel').getBoundingClientRect()
+      const hint = [...document.querySelectorAll('div')].find((el) => el.textContent === 'Torch · tap wood to light it')
+      const h = hint?.getBoundingClientRect()
+      const row = [...tools.parentElement.children].map((el) => el.getBoundingClientRect())
+      return {
+        drawerHidden: document.querySelector('#settings-drawer').getAttribute('aria-hidden'),
+        flame: tools.dataset.torch === 'true',
+        deckRow: row.every((r) => Math.abs(r.top - row[0].top) < 1 && r.right <= deck.right + 0.5 && r.left >= deck.left - 0.5),
+        toolsLabel: tools.innerText.trim(),
+        hint: h ? { inBand: h.top >= hud.bottom && h.bottom <= deck.top, inside: h.left >= 0 && h.right <= window.innerWidth, clipped: hint.scrollWidth > hint.clientWidth + 1 } : null,
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      }
+    })
+    check(
+      `fire 20 layout: armed, the drawer closes, Tools wears the flame, the deck stays one row and the Torch hint fits at ${vp.name}`,
+      armed.drawerHidden === 'true' && armed.flame && armed.deckRow && armed.toolsLabel === 'TOOLS' && armed.hint && armed.hint.inBand && armed.hint.inside && !armed.hint.clipped && !armed.overflowX,
+      JSON.stringify(armed),
+    )
+    const b = await p5.evaluate((id) => window.__playground.debugSnapshot().bodies.find((x) => x.id === id), id)
+    const cdp5 = await ctx5.newCDPSession(p5)
+    const t5 = (type, x, y) => cdp5.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y, id: 1, radiusX: 6, radiusY: 6, force: 1 }] })
+    await t5('touchStart', b.screen[0], b.screen[1])
+    await sleep(40)
+    await t5('touchEnd', 0, 0)
+    await sleep(400)
+    const lit = await p5.evaluate((id) => window.__playground.debugSnapshot().bodies.find((x) => x.id === id)?.burning, id)
+    await p5.screenshot({ path: path.join(OUT, `50-torch-armed-${vp.width}x${vp.height}.png`) })
+    check(`fire 20 layout: a tap with the Torch lights wood at ${vp.name}`, lit === true && p5Errors.length === 0, p5Errors.join(' | '))
+    await ctx5.close()
   }
 
   // ---- Viewport: no page scroll / overscroll ----

@@ -47,6 +47,7 @@ import {
 import { fractureLayout, sliceLayout } from './breakage'
 import { ELEMENTS, ELEMENT_IDS, ELEMENT_INDEX, ELEMENT_LOOKS, WOOD_GRAIN, isElementId, type ElementId } from './elements'
 import { CONDUCTIVITY, GLOW, HEAT, MELT, NO_PIN, clamp01, glowAmount, heatTick, meltGain, meltStepsFor, smoothstep } from './heat'
+import { FIRE, canIgnite, charAmount, fireGlow, fireTick, type FireBody, type FireHooks, type FireTickStats } from './fire'
 import { Explosions, ImpactRings, LaserOverlay, SingularityFx } from './effects'
 import {
   CUBE_FORM,
@@ -166,6 +167,8 @@ export interface SavedBody {
   material: MaterialClass
   /** What the body is made of (missing in saves from before elements: Standard). */
   element?: ElementId
+  /** Charred wood (a body burning when saved is saved as charred). Missing = never burned. */
+  hasBurned?: boolean
   mass: number
   sleeping: boolean
 }
@@ -192,7 +195,10 @@ interface Bucket {
   matDirty: boolean
 }
 
-interface PhysObject {
+/** Outcome of a Torch tap. */
+export type TorchResult = 'ignited' | 'heated' | 'ignored' | 'capped' | 'unavailable'
+
+interface PhysObject extends FireBody {
   id: number
   form: Form
   material: MaterialClass
@@ -208,6 +214,9 @@ interface PhysObject {
   /** Glow and wet sheen last written to the instance attribute. */
   glow: number
   wet: number
+  /** Wood only: fire glow (1 burning, T on an ember) and char amount, written to the same channels. */
+  fireGlow: number
+  char: number
   /** Index into the heat tick's arrays (set at the start of each tick). */
   heatIdx: number
   /**
@@ -278,6 +287,9 @@ interface BodyInit {
   temp?: number
   melt?: number
   meltSteps?: number
+  /** Fire: an ember (debris from burning wood), or charred / burned wood. */
+  isEmber?: boolean
+  hasBurned?: boolean
   pos: THREE.Vector3
   quat: THREE.Quaternion
   linvel?: THREE.Vector3
@@ -443,6 +455,9 @@ function easeOutBack(t: number): number {
   const c3 = c1 + 1
   return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2)
 }
+
+/** Fire colours (sRGB), fixed in every theme: burning glow, a cooling ember's red, the char tint. */
+const FIRE_LOOK = { fire: '#ff7418', ember: '#ff2a06', char: '#1a120e', max: 1.15 } as const
 
 /** Ice's thin water sheen (visual only): it turns glossy as it warms toward melting. */
 function iceWetness(t: number): number {
@@ -615,6 +630,7 @@ export class PhysicsEngine {
     temps: new Float64Array(MAX_BODIES),
     cond: new Float64Array(MAX_BODIES),
     pins: new Float64Array(MAX_BODIES),
+    cool: new Float64Array(MAX_BODIES),
     out: new Float64Array(MAX_BODIES),
     hot: new Uint8Array(MAX_BODIES),
     pairs: new Int32Array(MAX_BODIES * 48),
@@ -633,6 +649,32 @@ export class PhysicsEngine {
   }[] = []
   /** Bodies Rapier wakes when a melting collider changes, but that don't rest on it: back to sleep. */
   private resleepAfterStep: PhysObject[] = []
+  /** Fire (the rules are in fire.ts): live bodies handed to the fire tick (scratch). */
+  private readonly fireLive: PhysObject[] = []
+  private readonly fireHooks: FireHooks<PhysObject> = {
+    ignite: (o) => {
+      this.ignite(o, 'spread')
+    },
+    burnOut: (o) => this.burnOut(o),
+  }
+  /** Diagnostics since the last Clear / load: every ignition, burn-out, crumble and Torch tap. */
+  private readonly fireLog: {
+    id: number
+    time: number
+    cause: 'torch' | 'spread'
+    isDebris: boolean
+    burningAfter: number
+    sleeping: boolean
+    sources: { id: number; kind: 'burning' | 'metal' | 'ember'; temp: number }[]
+  }[] = []
+  private readonly burnLog: { id: number; time: number; outcome: 'crumble' | 'char' }[] = []
+  private readonly crumbleLog: { id: number; time: number; embers: number[]; reason: 'burn-out' | 'shatter' }[] = []
+  private readonly torchLog: { id: number; time: number; result: TorchResult }[] = []
+  private fireStats = { maxBurning: 0, refused: 0, peakBodies: 0, deferredTicks: 0, last: null as FireTickStats | null }
+  /** Test hook: the recycler finds nothing to recycle (as if every slot were held). */
+  private recycleBlocked = false
+  /** A Torch tap in progress (the pointer is ours until it lifts). */
+  private torchPointer: number | null = null
   /** Bodies created "asleep": put to sleep after the next step, once their contacts exist. */
   private sleepAfterStep: PhysObject[] = []
   private detonations: { obj: PhysObject; dueStep: number }[] = []
@@ -762,6 +804,11 @@ export class PhysicsEngine {
       uElemSheen: { value: [0, 0, 0, 0] },
       uGrain: { value: WOOD_GRAIN },
       uGlowMax: { value: GLOW.max },
+      // Fire looks: fixed warm colours, the same in every theme (applyTheme never touches them).
+      uFire: { value: new THREE.Color(FIRE_LOOK.fire) },
+      uEmber: { value: new THREE.Color(FIRE_LOOK.ember) },
+      uChar: { value: new THREE.Color(FIRE_LOOK.char) },
+      uFireMax: { value: FIRE_LOOK.max },
     }
     const shapeMaterial = createShapeMaterial(this.shapeUniforms)
     const iceMaterial = createShapeMaterial(this.shapeUniforms, { transparent: true })
@@ -1037,7 +1084,11 @@ export class PhysicsEngine {
     }
     this.destructible = on
     if (!on) {
-      for (const obj of this.fractureQueue) obj.pendingFracture = false
+      for (const obj of this.fractureQueue) {
+        obj.pendingFracture = false
+        // A burned-out body waiting to crumble chars in place instead.
+        if (obj.crumbling) this.charInPlace(obj)
+      }
       this.fractureQueue = []
     }
   }
@@ -1046,6 +1097,7 @@ export class PhysicsEngine {
     this.mode = mode
     if (mode !== 'interact' && this.drag) this.endDrag(true)
     if (mode !== 'slice' && this.slice) this.endSlice()
+    if (mode !== 'torch') this.endTorch()
     this.applyModeToControls()
   }
 
@@ -1319,6 +1371,7 @@ export class PhysicsEngine {
       if (this.drag) this.endDrag(false)
       if (this.slice) this.endSlice()
       if (this.singularityGesture) this.endSingularityGesture(false)
+      this.endTorch()
       this.accumulator = 0
     }
     this.audio?.freeze(frozen)
@@ -1441,7 +1494,9 @@ export class PhysicsEngine {
     for (const obj of [...this.alive]) this.despawn(obj, 'instant')
     this.fractureQueue = []
     this.detonations = []
-    // Heat pauses in Puzzle mode; the sandbox comes back cold (its elements are in the stash).
+    // Heat and fire pause in Puzzle mode; every fire goes out (burning bodies are in the
+    // stash as charred) and the sandbox comes back cold.
+    this.endTorch()
     this.resetHeat()
     this.explosions.clear()
     // Puzzle physics: Earth gravity, fixed materials, breakable structures.
@@ -1856,6 +1911,8 @@ export class PhysicsEngine {
         colorIndex: o.colorIndex,
         material: o.material,
         element: o.element,
+        // Burning (or crumbling) bodies are saved as charred: a load never relights them.
+        ...(o.hasBurned || o.burning ? { hasBurned: true } : {}),
         mass: o.mass,
         sleeping: o.body.isSleeping(),
       })
@@ -1875,7 +1932,8 @@ export class PhysicsEngine {
     for (const obj of [...this.alive]) this.despawn(obj, 'instant')
     this.fractureQueue = []
     this.detonations = []
-    // Elements are saved; temperatures, pins and melt progress start over (cold).
+    // Elements and charred wood are saved; temperatures, pins, melt progress and
+    // fires start over (cold, nothing burning).
     this.resetHeat()
     let restored = 0
     for (const b of scene.bodies.slice(0, MAX_BODIES)) {
@@ -1887,6 +1945,7 @@ export class PhysicsEngine {
         form: makeForm(b.type, b.dimensions[0], b.dimensions[1], b.dimensions[2]),
         material: b.material,
         element: isElementId(b.element) ? b.element : 'standard',
+        hasBurned: b.hasBurned === true,
         pos: new THREE.Vector3(x, y, z),
         quat: new THREE.Quaternion(qx, qy, qz, qw).normalize(),
         mass: b.mass > 0 ? b.mass : undefined,
@@ -2022,6 +2081,78 @@ export class PhysicsEngine {
     return this.simTime
   }
 
+  /** debugAdvance, timing every physics step (ms): the frame budget under load. */
+  debugAdvanceTimed(seconds: number) {
+    const n = Math.max(0, Math.round(seconds / FIXED_DT))
+    const t: number[] = []
+    for (let i = 0; i < n; i++) {
+      const t0 = performance.now()
+      this.stepPhysics()
+      t.push(performance.now() - t0)
+    }
+    this.markActive()
+    const sorted = [...t].sort((a, b) => a - b)
+    return {
+      simTime: this.simTime,
+      steps: n,
+      avg: t.reduce((a, b) => a + b, 0) / (n || 1),
+      p95: sorted[Math.floor(sorted.length * 0.95)] ?? 0,
+      p99: sorted[Math.floor(sorted.length * 0.99)] ?? 0,
+      max: sorted[sorted.length - 1] ?? 0,
+      over16: t.filter((x) => x > 1000 / 60).length,
+      bodies: this.alive.length,
+    }
+  }
+
+  /** The Torch on one body, exactly as a tap on it. */
+  debugTorch(id: number): TorchResult | null {
+    const obj = this.alive.find((o) => o.id === id)
+    return obj ? this.applyTorch(obj) : null
+  }
+
+  /** Break a body through the shatter path right now (as an impact would). Returns the new shard ids. */
+  debugShatter(id: number): number[] | null {
+    const obj = this.alive.find((o) => o.id === id)
+    if (!obj) return null
+    const before = this.nextId
+    this.fracture(obj)
+    return this.alive.filter((o) => o.id >= before).map((o) => o.id)
+  }
+
+  /** Slice a body in two with a vertical cut through its centre (the laser's own path). Returns the halves' ids. */
+  debugSlice(id: number): number[] | null {
+    const obj = this.alive.find((o) => o.id === id)
+    if (!obj?.body || obj.isDebris || obj.isSliced || obj.isNitro) return null
+    const before = this.nextId
+    if (!this.sliceObject(obj, new THREE.Vector3(1, 0, 0), obj.currPos.clone())) return null
+    return this.alive.filter((o) => o.id >= before).map((o) => o.id)
+  }
+
+  /** Put a body at a point, at rest (velocities zeroed), and wake it. */
+  debugPlace(id: number, x: number, y: number, z: number): boolean {
+    const obj = this.alive.find((o) => o.id === id)
+    const body = obj?.body
+    if (!obj || !body) return false
+    body.setTranslation({ x, y, z }, true)
+    body.setLinvel({ x: 0, y: 0, z: 0 }, true)
+    body.setAngvel({ x: 0, y: 0, z: 0 }, true)
+    obj.currPos.set(x, y, z)
+    obj.prevPos.set(x, y, z)
+    obj.settled = false
+    this.markActive()
+    return true
+  }
+
+  /** Test hook: while on, the recycler finds nothing it may recycle (every slot is held). */
+  debugBlockRecycling(on: boolean): void {
+    this.recycleBlocked = on
+  }
+
+  /** Forget the fire diagnostics (logs and peaks) without touching any body. */
+  debugFireReset(): void {
+    this.resetFireStats()
+  }
+
   /** The resolved look of every element in the active theme, read back from the live materials. */
   debugElementLooks() {
     const u = this.shapeUniforms
@@ -2046,6 +2177,12 @@ export class PhysicsEngine {
     return {
       theme: this.theme.id,
       looks,
+      fire: {
+        fire: '#' + u.uFire.value.getHexString(THREE.SRGBColorSpace),
+        ember: '#' + u.uEmber.value.getHexString(THREE.SRGBColorSpace),
+        char: '#' + u.uChar.value.getHexString(THREE.SRGBColorSpace),
+        max: u.uFireMax.value,
+      },
       floor: '#' + this.themed.floor.color.getHexString(THREE.SRGBColorSpace),
       background: '#' + (this.scene.background as THREE.Color).getHexString(THREE.SRGBColorSpace),
       glowMax: u.uGlowMax.value,
@@ -2082,7 +2219,7 @@ export class PhysicsEngine {
       visualExtent: [_scale.x * half.x, _scale.y * half.y, _scale.z * half.z],
       colliderExtent: o.collider ? colliderExtent(o.collider) : null,
       aMat: m,
-      emissive: m ? m[1] * this.shapeUniforms.uGlowMax.value : 0,
+      emissive: m ? m[1] * (o.element === 'wood' ? this.shapeUniforms.uFireMax.value : this.shapeUniforms.uGlowMax.value) : 0,
     }
   }
 
@@ -2261,6 +2398,20 @@ export class PhysicsEngine {
         })(),
         meltLog: this.meltLog.map((e) => ({ ...e })),
       },
+      fire: {
+        burning: this.burningCount(),
+        embers: this.alive.filter((o) => o.isEmber).length,
+        maxBurning: this.fireStats.maxBurning,
+        refused: this.fireStats.refused,
+        peakBodies: this.fireStats.peakBodies,
+        deferredTicks: this.fireStats.deferredTicks,
+        last: this.fireStats.last ? { ...this.fireStats.last } : null,
+        ignitions: this.fireLog.map((e) => ({ ...e, sources: e.sources.map((x) => ({ ...x })) })),
+        burnOuts: this.burnLog.map((e) => ({ ...e })),
+        crumbles: this.crumbleLog.map((e) => ({ ...e, embers: [...e.embers] })),
+        torch: this.torchLog.map((e) => ({ ...e })),
+        torchArmed: this.mode === 'torch',
+      },
       restitution: this.restitution,
       friction: this.friction,
       puzzle: this.puzzle
@@ -2330,7 +2481,18 @@ export class PhysicsEngine {
           form: o.form.type,
           material: o.material,
           element: o.element,
-          flammable: ELEMENTS[o.element].flammable,
+          // Can catch fire now: Wood, not debris, never burned (and not already burning).
+          flammable: canIgnite(o) && ELEMENTS[o.element].flammable,
+          burning: o.burning,
+          hasBurned: o.hasBurned,
+          isEmber: o.isEmber,
+          crumbling: o.crumbling,
+          burnTicks: o.burnTicks,
+          exposureTicks: o.exposureTicks,
+          exposureGap: o.exposureGap,
+          fireGlow: o.fireGlow,
+          char: o.char,
+          bornAt: o.bornAt,
           temp: o.temp,
           pin: Number.isFinite(o.pin) ? o.pin : null,
           melt: o.melt,
@@ -2565,6 +2727,8 @@ export class PhysicsEngine {
     const grace = init.grace
     const bucket = element === 'ice' ? this.iceBuckets[init.form.type] : this.opaqueBuckets[init.form.type]
     const temp = clamp01(init.temp ?? 0)
+    const isEmber = isDebris && !!init.isEmber
+    const hasBurned = isEmber || !!init.hasBurned
     const obj: PhysObject = {
       id: this.nextId++,
       form: init.form,
@@ -2577,6 +2741,16 @@ export class PhysicsEngine {
       meltSteps: init.meltSteps ?? 0,
       glow: element === 'metal' ? glowAmount(temp) : 0,
       wet: element === 'ice' ? iceWetness(temp) : 0,
+      fireGlow: element === 'wood' && isEmber ? FIRE.emberGlow * clamp01(temp) : 0,
+      char: element === 'wood' && hasBurned ? 1 : 0,
+      isEmber,
+      hasBurned,
+      burning: false,
+      crumbling: false,
+      burnTicks: 0,
+      exposureTicks: 0,
+      exposureGap: 0,
+      fireSource: false,
       heatIdx: -1,
       touching: new Set(),
       body,
@@ -2616,8 +2790,10 @@ export class PhysicsEngine {
       unbreakable: !!init.unbreakable,
     }
     this.alive.push(obj)
+    if (this.alive.length > this.fireStats.peakBodies) this.fireStats.peakBodies = this.alive.length
     bucket.list.push(obj)
     bucket.colorDirty = true
+    bucket.matDirty = true
     this.byCollider.set(collider.handle, obj)
     this.markActive()
     if (init.sleeping) this.sleepAfterStep.push(obj)
@@ -2664,6 +2840,7 @@ export class PhysicsEngine {
   }
 
   private recycleOne(): boolean {
+    if (this.recycleBlocked) return false
     const dragged = this.drag?.obj
     const find = (pred: (o: PhysObject) => boolean) => this.alive.find((o) => o !== dragged && pred(o))
     const victim =
@@ -2734,7 +2911,13 @@ export class PhysicsEngine {
     this.fractureQueue.push(obj)
   }
 
-  /** Shatter into 4–6 debris shards that share the parent's mass and momentum. */
+  /**
+   * Shatter into 4–6 debris shards that share the parent's mass and momentum.
+   * The parent's state when it breaks decides the shards: a burning parent (a
+   * burn-out crumble, or burning wood hit hard or caught in a blast) breaks into
+   * embers; anything else into plain impact shards. At the body cap the usual
+   * recycling makes room; if it can't, there are no shards and the parent is gone.
+   */
   private fracture(obj: PhysObject): void {
     if (!obj.body || obj.dieT !== null || obj.isDebris || obj.unbreakable) return
     const parent = this.readBodyState(obj)
@@ -2742,13 +2925,21 @@ export class PhysicsEngine {
     const totalVolume = layout.reduce((s, c) => s + c.volume, 0)
     const parentMass = obj.mass
     const color = obj.color
+    const embers = obj.burning
+    const crumble = obj.crumbling
+    const crumbleEntry = embers ? { id: obj.id, time: this.simTime, embers: [] as number[], reason: crumble ? ('burn-out' as const) : ('shatter' as const) } : null
+    if (crumbleEntry) {
+      this.crumbleLog.push(crumbleEntry)
+      if (this.crumbleLog.length > 256) this.crumbleLog.shift()
+    }
     this.despawn(obj, 'instant')
     if (!this.ensureCapacity(layout.length)) return
 
     const toCamera = this.camera.position.clone().sub(parent.pos).normalize()
     this.impactRings.spawn(parent.pos, toCamera, color, 0.9)
-    // Crystalline burst at the moment of fracture (debris report no contact forces, so no impact sounds of their own).
-    this.audio?.shatter(Math.min(1, parentMass))
+    // Crystalline burst at the moment of fracture (debris report no contact forces, so no
+    // impact sounds of their own). A burn-out crumble is silent: fire audio comes later.
+    if (!crumble) this.audio?.shatter(Math.min(1, parentMass))
 
     for (const child of layout) {
       const pos = child.pos.clone().applyQuaternion(parent.quat).add(parent.pos)
@@ -2761,9 +2952,12 @@ export class PhysicsEngine {
         form: child.form,
         material: 'shard',
         element: obj.element,
-        temp: obj.temp,
+        // Embers are born at T = 1 and charred; impact shards keep the parent's heat (and its char).
+        temp: embers ? 1 : obj.temp,
         melt: obj.melt,
         meltSteps: obj.meltSteps,
+        isEmber: embers,
+        hasBurned: embers || obj.hasBurned,
         pos,
         quat,
         linvel,
@@ -2775,6 +2969,7 @@ export class PhysicsEngine {
         shade: obj.shade + (Math.random() - 0.5) * 0.16,
         isDebris: true,
       })
+      crumbleEntry?.embers.push(frag.id)
       // Modest outward scatter impulse: J = m · Δv along the shard's direction.
       const push = child.push.clone().applyQuaternion(parent.quat)
       const dv = FRACTURE_SCATTER_SPEED * (0.7 + Math.random() * 0.6)
@@ -2811,6 +3006,9 @@ export class PhysicsEngine {
         temp: obj.temp,
         melt: obj.melt,
         meltSteps: obj.meltSteps,
+        // Slicing burning wood puts it out: both halves are charred (unpinned, cooling
+        // from T = 1), never embers and never a second burn. Unburned halves stay flammable.
+        hasBurned: obj.hasBurned || obj.burning,
         pos,
         quat,
         // Inherit the parent's motion: v + ω × r, same spin.
@@ -2933,6 +3131,8 @@ export class PhysicsEngine {
       B.objs[n] = o
       B.temps[n] = o.temp
       B.cond[n] = CONDUCTIVITY[o.element]
+      // Embers cool fast (0.3/s); everything else at the heat model's rate.
+      B.cool[n] = o.isEmber ? FIRE.emberCooling : HEAT.cooling
       B.pins[n] = o.pin
       const pinned = Number.isFinite(o.pin)
       B.hot[n] = (pinned ? clamp01(o.pin) : o.temp) > HEAT.hot ? 1 : 0
@@ -2975,6 +3175,7 @@ export class PhysicsEngine {
       B.pins.subarray(0, n),
       HEAT.dt,
       B.out.subarray(0, n),
+      B.cool.subarray(0, n),
     )
 
     let melting: PhysObject[] | null = null
@@ -3017,16 +3218,23 @@ export class PhysicsEngine {
     }
   }
 
-  /** Update a body's glow / wet sheen from its temperature. True if the instance attribute changed. */
+  /**
+   * Update a body's look from its temperature and fire state: metal glow, ice wet
+   * sheen, and on wood the fire glow and char. True if the instance attribute changed.
+   */
   private refreshHeatLook(o: PhysObject): boolean {
+    const wood = o.element === 'wood'
     const glow = o.element === 'metal' ? glowAmount(o.temp) : 0
     const wet = o.element === 'ice' ? iceWetness(o.temp) : 0
+    const fg = wood ? fireGlow(o) : 0
+    const ch = wood ? charAmount(o) : 0
     // Skip invisible changes, but always land exactly on 0 (the glow switches off).
-    const dg = Math.abs(glow - o.glow) > 1e-3 || (glow === 0) !== (o.glow === 0)
-    const dw = Math.abs(wet - o.wet) > 1e-3 || (wet === 0) !== (o.wet === 0)
-    if (!dg && !dw) return false
+    const differs = (a: number, b: number) => Math.abs(a - b) > 1e-3 || (a === 0) !== (b === 0)
+    if (!differs(glow, o.glow) && !differs(wet, o.wet) && !differs(fg, o.fireGlow) && !differs(ch, o.char)) return false
     o.glow = glow
     o.wet = wet
+    o.fireGlow = fg
+    o.char = ch
     o.bucket.matDirty = true
     return true
   }
@@ -3133,20 +3341,33 @@ export class PhysicsEngine {
     obj.touching.clear()
   }
 
-  /** Clear All / load: no heat state outlives the bodies. */
+  /** Clear All / load / Puzzle: no heat or fire state outlives the bodies. */
   private resetHeat(): void {
     this.heatStepCounter = 0
     this.resleepAfterStep = []
     this.meltLog.length = 0
+    this.resetFireStats()
+  }
+
+  private resetFireStats(): void {
+    this.fireLog.length = 0
+    this.burnLog.length = 0
+    this.crumbleLog.length = 0
+    this.torchLog.length = 0
+    this.fireStats = { maxBurning: this.burningCount(), refused: 0, peakBodies: this.alive.length, deferredTicks: 0, last: null }
   }
 
   /** Set a body's temperature once (0…1). Sleeping bodies stay asleep. Dev / test heater. */
   setTemp(id: number, t: number): boolean {
     const o = this.alive.find((b) => b.id === id)
     if (!o || !Number.isFinite(t)) return false
+    this.heatTo(o, t)
+    return true
+  }
+
+  private heatTo(o: PhysObject, t: number): void {
     o.temp = clamp01(t)
     if (this.refreshHeatLook(o)) this.markActive()
-    return true
   }
 
   /**
@@ -3156,14 +3377,148 @@ export class PhysicsEngine {
   pinTemp(id: number, t: number | null): boolean {
     const o = this.alive.find((b) => b.id === id)
     if (!o) return false
+    this.holdTemp(o, t)
+    return true
+  }
+
+  private holdTemp(o: PhysObject, t: number | null): void {
     if (t === null || !Number.isFinite(t)) {
       o.pin = NO_PIN
-      return true
+      return
     }
     o.pin = clamp01(t)
     o.temp = o.pin
     if (this.refreshHeatLook(o)) this.markActive()
+  }
+
+  // =====================================================================
+  // Fire (the rules are in fire.ts; this is the plumbing)
+  // =====================================================================
+
+  private burningCount(): number {
+    let n = 0
+    for (const o of this.alive) if (o.burning) n++
+    return n
+  }
+
+  /**
+   * One fire tick, right after the heat tick (so it shares its clock: paused while
+   * frozen and in Puzzle mode). Burns advance, burned-out bodies crumble or char,
+   * exposure timers build from the ignition sources each body touches, and bodies
+   * at 1 s ignite while fewer than 24 burn. Sleeping bodies are never woken.
+   */
+  private runFireTick(): void {
+    const live = this.fireLive
+    live.length = 0
+    for (const o of this.alive) if (o.body && o.collider) live.push(o)
+    const stats = fireTick(live, (o) => o.touching, this.fireHooks)
+    this.fireStats.last = stats
+    if (stats.deferred) this.fireStats.deferredTicks++
+    if (stats.burning > this.fireStats.maxBurning) this.fireStats.maxBurning = stats.burning
+    // Burning wood darkens as it burns; embers dim as they cool (refreshed with the heat look).
+    let changed = false
+    for (const o of live) if (o.burning && this.refreshHeatLook(o)) changed = true
+    if (changed) this.needsRender = true
+    live.length = 0
+  }
+
+  /**
+   * Set a body on fire: held at T = 1 through the pinTemp hook for 6 s. Enforces the
+   * core rule itself (Wood, not debris, never burned), whatever the caller checked.
+   * It does not wake the body or anything it touches.
+   */
+  private ignite(o: PhysObject, cause: 'torch' | 'spread'): boolean {
+    if (!canIgnite(o) || !o.body || o.dieT !== null) {
+      this.fireStats.refused++
+      return false
+    }
+    o.burning = true
+    o.burnTicks = 0
+    o.exposureTicks = 0
+    o.exposureGap = 0
+    this.holdTemp(o, 1)
+    this.refreshHeatLook(o)
+    const burning = this.burningCount()
+    if (burning > this.fireStats.maxBurning) this.fireStats.maxBurning = burning
+    this.fireLog.push({
+      id: o.id,
+      time: this.simTime,
+      cause,
+      isDebris: o.isDebris,
+      burningAfter: burning,
+      sleeping: o.body.isSleeping(),
+      sources:
+        cause === 'spread'
+          ? [...o.touching]
+              .filter((t) => t.fireSource)
+              .map((t) => ({ id: t.id, kind: t.burning ? ('burning' as const) : t.isEmber ? ('ember' as const) : ('metal' as const), temp: t.temp }))
+          : [],
+    })
+    if (this.fireLog.length > 512) this.fireLog.shift()
+    this.markActive()
     return true
+  }
+
+  /**
+   * A burn is over: it has burned. With Destructible on it crumbles into embers
+   * through the shatter path (it keeps burning, and its slot, until it breaks up a
+   * step or two later); with it off it chars in place.
+   */
+  private burnOut(o: PhysObject): void {
+    o.hasBurned = true
+    if (this.destructible && !o.unbreakable && !o.isNitro && o.body) {
+      o.crumbling = true
+      this.queueFracture(o)
+      this.burnLog.push({ id: o.id, time: this.simTime, outcome: 'crumble' })
+    } else {
+      this.charInPlace(o)
+      this.burnLog.push({ id: o.id, time: this.simTime, outcome: 'char' })
+    }
+    if (this.burnLog.length > 512) this.burnLog.shift()
+  }
+
+  /** Put a fire out in place: charred (dark), unpinned, cooling normally, never to burn again. */
+  private charInPlace(o: PhysObject): void {
+    o.burning = false
+    o.crumbling = false
+    o.hasBurned = true
+    o.burnTicks = FIRE.burnTicks
+    this.holdTemp(o, null)
+    if (this.refreshHeatLook(o)) this.markActive()
+  }
+
+  /**
+   * The Torch: intact, never-burned wood ignites; metal, ice and standard bodies are
+   * heated to T = 1 once. Debris, burning and charred wood are left alone, and at the
+   * cap a wood tap does nothing (it is not queued). Sandbox only, and not while frozen.
+   */
+  private applyTorch(obj: PhysObject): TorchResult {
+    let result: TorchResult
+    if (this.puzzle || this.frozen || this.disposed) result = 'unavailable'
+    else if (!obj.body || obj.dieT !== null || obj.isDebris) result = 'ignored'
+    else if (obj.element === 'wood') {
+      if (!canIgnite(obj)) result = 'ignored'
+      else if (this.burningCount() >= FIRE.maxBurning) result = 'capped'
+      else result = this.ignite(obj, 'torch') ? 'ignited' : 'ignored'
+    } else {
+      this.heatTo(obj, 1)
+      result = 'heated'
+    }
+    this.torchLog.push({ id: obj.id, time: this.simTime, result })
+    if (this.torchLog.length > 128) this.torchLog.shift()
+    return result
+  }
+
+  private endTorch(): void {
+    const id = this.torchPointer
+    if (id === null) return
+    this.torchPointer = null
+    try {
+      if (this.canvas.hasPointerCapture(id)) this.canvas.releasePointerCapture(id)
+    } catch {
+      /* pointer already gone */
+    }
+    this.applyModeToControls()
   }
 
   getTemp(id: number): number | null {
@@ -3549,6 +3904,7 @@ export class PhysicsEngine {
       const obj = this.fractureQueue.shift()!
       if (!obj.pendingFracture) continue
       obj.pendingFracture = false
+      if (obj.body && obj.crumbling && !this.destructible) this.charInPlace(obj)
       if (!obj.body || !this.destructible) continue
       this.fracture(obj)
       n++
@@ -3668,11 +4024,12 @@ export class PhysicsEngine {
       }
     }
 
-    // 9. Heat: one tick every HEAT.tickSteps physics steps (simulation time, fixed dt).
-    // Paused while frozen and in Puzzle mode.
+    // 9. Heat, then fire: one tick every HEAT.tickSteps physics steps (simulation time,
+    // fixed dt). Both pause while frozen and in Puzzle mode.
     if (!this.frozen && !this.puzzle && ++this.heatStepCounter >= HEAT.tickSteps) {
       this.heatStepCounter = 0
       this.runHeatTick()
+      this.runFireTick()
     }
 
     // 10. Puzzle: decide the shot (once).
@@ -3747,9 +4104,11 @@ export class PhysicsEngine {
           mesh.setColorAt(i, _tmpColor)
         }
         if (writeMats && matArray) {
+          // Wood carries its fire glow and char in the channels metal and ice use for heat.
+          const wood = obj.element === 'wood'
           matArray[i * 3] = ELEMENT_INDEX[obj.element]
-          matArray[i * 3 + 1] = obj.glow
-          matArray[i * 3 + 2] = obj.wet
+          matArray[i * 3 + 1] = wood ? obj.fireGlow : obj.glow
+          matArray[i * 3 + 2] = wood ? obj.char : obj.wet
         }
       }
       mesh.count = list.length
@@ -4006,7 +4365,7 @@ export class PhysicsEngine {
   private onPointerDown = (e: PointerEvent): void => {
     const othersDown = this.activePointers.size > 0
     this.activePointers.add(e.pointerId)
-    if (this.drag || this.slice || this.singularityGesture || this.launch || othersDown) return
+    if (this.drag || this.slice || this.singularityGesture || this.launch || this.torchPointer !== null || othersDown) return
     if (e.pointerType === 'mouse' && e.button !== 0) return
     // Frozen: every touch belongs to the camera.
     if (this.frozen) return
@@ -4061,6 +4420,15 @@ export class PhysicsEngine {
     if (this.mode === 'slice') {
       this.claimPointer(e)
       this.startSlice(e)
+      return
+    }
+    if (this.mode === 'torch') {
+      // A tap on a body: light wood, heat anything else. A tap on nothing does nothing.
+      const hit = this.pick(e.clientX, e.clientY)
+      if (!hit) return
+      this.claimPointer(e)
+      this.torchPointer = e.pointerId
+      this.applyTorch(hit.obj)
       return
     }
     if (this.mode !== 'interact') return
@@ -4133,6 +4501,11 @@ export class PhysicsEngine {
     if (g && e.pointerId === g.pointerId) {
       e.stopImmediatePropagation()
       this.endSingularityGesture(e.type !== 'pointercancel' && !g.moved && !g.placing && e.timeStamp - g.startTime < 350)
+      return
+    }
+    if (this.torchPointer === e.pointerId) {
+      e.stopImmediatePropagation()
+      this.endTorch()
     }
   }
 
@@ -4166,6 +4539,9 @@ export class PhysicsEngine {
     } else if (this.launch && e.pointerId === this.launch.pointerId) {
       this.activePointers.delete(e.pointerId)
       this.endLaunch(true)
+    } else if (this.torchPointer === e.pointerId) {
+      this.activePointers.delete(e.pointerId)
+      this.endTorch()
     }
   }
 
@@ -4174,7 +4550,8 @@ export class PhysicsEngine {
       e.pointerId === this.drag?.pointerId ||
       e.pointerId === this.slice?.pointerId ||
       e.pointerId === this.singularityGesture?.pointerId ||
-      e.pointerId === this.launch?.pointerId
+      e.pointerId === this.launch?.pointerId ||
+      e.pointerId === this.torchPointer
     if (!owned) this.activePointers.delete(e.pointerId)
   }
 
@@ -4194,7 +4571,7 @@ export class PhysicsEngine {
     this.controls.mouseButtons.LEFT = camera ? THREE.MOUSE.ROTATE : null
     this.controls.mouseButtons.RIGHT = THREE.MOUSE.ROTATE
     // Camera interference safeguard: no orbiting while any tool owns the finger.
-    this.controls.enabled = !this.drag && !this.slice && !this.singularityGesture && !this.launch
+    this.controls.enabled = !this.drag && !this.slice && !this.singularityGesture && !this.launch && this.torchPointer === null
   }
 
   private onControlsChange = (): void => {
@@ -4296,6 +4673,7 @@ export class PhysicsEngine {
       if (this.slice) this.endSlice()
       if (this.singularityGesture) this.endSingularityGesture(false)
       if (this.launch) this.endLaunch(false)
+      this.endTorch()
     }
   }
 
