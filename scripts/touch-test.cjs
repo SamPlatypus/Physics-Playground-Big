@@ -237,21 +237,26 @@ let crashState = null
   await sleep(4000)
   await page.screenshot({ path: path.join(OUT, '08b-dock-framed.png') })
   // Grab a body that is visible above the open dock: picking must respect the shifted view.
-  s = await snap()
   const dockTop = await page.evaluate(() => document.getElementById('settings-drawer').getBoundingClientRect().top)
-  const visible = s.bodies.filter((b) => b.screen[1] > 120 && b.screen[1] < dockTop - 30 && b.screen[0] > 30 && b.screen[0] < 380)
-  if (visible.length) {
-    // Prefer a body at rest: a falling one can move out from under the finger before the touch lands.
-    const vb = visible.filter((b) => b.sleeping).pop() ?? visible[visible.length - 1]
+  const aboveDock = (b) => b.screen[1] > 120 && b.screen[1] < dockTop - 30 && b.screen[0] > 30 && b.screen[0] < 380
+  // Prefer bodies at rest: with friction 0 and bounce 1 still applied, a sliding body can move out
+  // from under the finger before the touch lands. Try the three stillest, each from a fresh snapshot,
+  // so a systematic framing error still fails every attempt.
+  const bodySpeed = (b) => Math.hypot(...b.vel)
+  const dockTried = []
+  let dockGrabbed = false
+  for (let attempt = 0; attempt < 3 && !dockGrabbed; attempt++) {
+    s = await snap()
+    const vb = s.bodies.filter((b) => aboveDock(b) && !dockTried.includes(b.id)).sort((a, b) => Number(b.sleeping) - Number(a.sleeping) || bodySpeed(a) - bodySpeed(b))[0]
+    if (!vb) break
+    dockTried.push(vb.id)
     await touch('touchStart', vb.screen[0], vb.screen[1])
     await sleep(60)
-    const sd = await snap()
-    check('grab works with dock open (framed view)', sd.dragging, `picked at ${vb.screen.map((v) => v.toFixed(0))}`)
+    dockGrabbed = (await snap()).dragging
     await touch('touchEnd', 0, 0)
     await sleep(100)
-  } else {
-    check('grab works with dock open (framed view)', false, 'no visible body above dock')
   }
+  check('grab works with dock open (framed view)', dockGrabbed, dockTried.length ? `attempts ${dockTried.length}` : 'no visible body above dock')
   await closeDrawer()
   await sleep(300)
 
@@ -394,7 +399,7 @@ let crashState = null
     debris.length >= 4 && debris.length <= 6 && w.s.bodies.length === debris.length,
     `lifted to y=${liftY.toFixed(2)}, ${debris.length} debris, peak impact ${Math.max(0, ...w.s.impacts.map((i) => i.energyPerKg)).toFixed(1)} J/kg`,
   )
-  check('fracture: debris have contact-force events disabled', debris.every((b) => b.activeEvents === 0), JSON.stringify(debris.map((b) => b.activeEvents)))
+  check('fracture: debris have contact-force events disabled', debris.every((b) => (b.activeEvents & 2) === 0), JSON.stringify(debris.map((b) => b.activeEvents)))
   check('fracture: debris carry the parent mass', Math.abs(debris.reduce((a, b) => a + b.mass, 0) - drop.mass) < 1e-3)
   await sleep(120)
   await page.screenshot({ path: path.join(OUT, '23-shattered.png') })
@@ -1481,6 +1486,693 @@ let crashState = null
     check('result card: Retry reloads the level', sB.puzzle.level === 2 && sB.puzzle.shots === 1 && sB.puzzle.result === null && (await cardInfo()) === null)
     await pb.screenshot({ path: path.join(OUT, '43-puzzle-l3.png') })
     await ctxB.close()
+  }
+
+  // =====================================================================
+  // Pass 4A-1: elemental materials (wood, ice, metal) and heat
+  // =====================================================================
+  {
+    const ev = (fn, arg) => page.evaluate(fn, arg)
+    const near = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps
+    const hexRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16))
+    const lab = ([r, g, b]) => {
+      const lin = (c) => ((c /= 255) <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4))
+      const [R, G, B] = [lin(r), lin(g), lin(b)]
+      const X = (0.4124 * R + 0.3576 * G + 0.1805 * B) / 0.95047
+      const Y = 0.2126 * R + 0.7152 * G + 0.0722 * B
+      const Z = (0.0193 * R + 0.1192 * G + 0.9505 * B) / 1.08883
+      const f = (t) => (t > 216 / 24389 ? Math.cbrt(t) : (24389 / 27 * t + 16) / 116)
+      return [116 * f(Y) - 16, 500 * (f(X) - f(Y)), 200 * (f(Y) - f(Z))]
+    }
+    // CIE76 colour difference.
+    const dE = (a, b) => {
+      const p = lab(a)
+      const q = lab(b)
+      return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2])
+    }
+    const ELS = ['standard', 'wood', 'ice', 'metal']
+    const THEME_IDS = ['industrial', 'neon', 'pastel', 'blueprint']
+    // [tint, roughness, metalness, opacity] per theme × material (Standard = the theme's first palette colour).
+    const EXPECTED_LOOKS = {
+      industrial: { standard: ['#f5c400', 0.62, 0.12, 1], wood: ['#a0693a', 0.84, 0, 1], ice: ['#6fd3ff', 0.08, 0, 0.8], metal: ['#aeb9c6', 0.32, 0.7, 1] },
+      neon: { standard: ['#ff2bd6', 0.32, 0.12, 1], wood: ['#d2803f', 0.8, 0, 1], ice: ['#7ff0ff', 0.06, 0, 0.66], metal: ['#c9b8f2', 0.26, 0.72, 1] },
+      pastel: { standard: ['#d9785d', 0.85, 0.12, 1], wood: ['#9c6b45', 0.9, 0, 1], ice: ['#86c6e4', 0.1, 0, 0.86], metal: ['#7f8b98', 0.42, 0.7, 1] },
+      blueprint: { standard: ['#ffffff', 0.55, 0.12, 1], wood: ['#d6a96a', 0.82, 0, 1], ice: ['#7fefff', 0.08, 0, 0.82], metal: ['#c4c9d2', 0.3, 0.72, 1] },
+    }
+    // Density, friction and bounce multipliers on top of the shape's own.
+    const PHYS = { standard: [1, 1, 1], wood: [0.55, 1, 0.85], ice: [0.92, 0.08, 0.8], metal: [3, 0.85, 0.35] }
+    const smooth = (t) => {
+      if (t <= 0.3) return 0
+      const x = Math.min(1, (t - 0.3) / 0.7)
+      return x * x * (3 - 2 * x)
+    }
+    const fresh = async () => {
+      await ev(() => {
+        const e = window.__playground
+        e.setFrozen(false)
+        e.clearAll()
+        e.debugAdvance(0.4)
+      })
+      await sleep(450) // shrink-out of the cleared bodies
+    }
+
+    await ev(() => {
+      const e = window.__playground
+      e.setTheme('industrial')
+      e.setDestructible(false) // exact placements below must not shatter
+      e.resetCamera()
+    })
+    await fresh()
+
+    // ---- 1. Material picker in the spawner ----
+    const chip0 = await page.getAttribute('[data-testid="material-chip"]', 'data-element')
+    await page.tap('[data-testid="material-chip"]')
+    await sleep(350)
+    const sheet = await ev(() => {
+      const sh = document.querySelector('[data-testid="material-sheet"]')
+      if (!sh) return null
+      const radios = [...sh.querySelectorAll('[role="radio"]')]
+      return {
+        labels: radios.map((r) => r.getAttribute('aria-label')).join(','),
+        checked: radios.filter((r) => r.getAttribute('aria-checked') === 'true').map((r) => r.getAttribute('aria-label')).join(','),
+      }
+    })
+    check(
+      'materials: the spawner chip opens a picker with Standard, Wood, Ice and Metal (Standard selected by default)',
+      chip0 === 'standard' && sheet?.labels === 'Standard,Wood,Ice,Metal' && sheet.checked === 'Standard',
+      JSON.stringify({ chip0, sheet }),
+    )
+    await page.tap('[data-testid="material-wood"]')
+    await sleep(350)
+    const chip1 = await page.getAttribute('[data-testid="material-chip"]', 'data-element')
+    const stored = await ev(() => JSON.parse(localStorage.getItem('pp.element') ?? 'null'))
+    const sheetGone = (await page.locator('[data-testid="material-sheet"]').count()) === 0
+    await ev(() => window.__playground.debugQueueSpawns([[-1.5, 0.6, 0], [1.5, 0.6, 0]]))
+    await page.tap('button[aria-label="Spawn Cube"]')
+    await sleep(120)
+    await page.tap('button[aria-label="Spawn Nitro"]')
+    await sleep(400)
+    let s4 = await snap()
+    const woodCube = s4.bodies.find((b) => b.form === 'cube')
+    const nitro4 = s4.bodies.find((b) => b.isNitro)
+    check(
+      'materials: picking Wood closes the sheet and is remembered; the spawn buttons make wood (Nitro stays Nitro)',
+      chip1 === 'wood' && stored === 'wood' && sheetGone && woodCube?.element === 'wood' && woodCube.flammable === true && nitro4?.element === 'standard' && s4.bodies.length === 2,
+      JSON.stringify({ chip1, stored, sheetGone, wood: woodCube && [woodCube.element, woodCube.flammable], nitro: nitro4?.element }),
+    )
+    await page.tap('[data-testid="material-chip"]')
+    await sleep(300)
+    await page.tap('[data-testid="material-standard"]')
+    await sleep(300)
+    await fresh()
+
+    // ---- 2. Mass, friction and bounce per material ----
+    const phys = await ev(() => {
+      const e = window.__playground
+      const els = ['standard', 'wood', 'ice', 'metal']
+      const cubes = els.map((el, i) => e.debugSpawnAt('cube', -2.4 + i * 1.6, 0.475, -1.6, 0, el))
+      const spheres = els.map((el, i) => e.debugSpawnAt('sphere', -2.4 + i * 1.6, 0.5, 0, 0, el))
+      const cyls = els.map((el, i) => e.debugSpawnAt('cylinder', -2.4 + i * 1.6, 0.55, 1.6, 0, el))
+      const s = e.debugSnapshot()
+      const get = (id) => s.bodies.find((b) => b.id === id)
+      return { rows: [cubes.map(get), spheres.map(get), cyls.map(get)], ids: [...cubes, ...spheres, ...cyls] }
+    })
+    const physBad = []
+    for (const row of phys.rows) {
+      const base = row[0]
+      for (const b of row) {
+        const [d, f, r] = PHYS[b.element]
+        if (!near(b.mass / base.mass, d, 1e-4) || !near(b.friction / base.friction, f, 1e-4) || !near(b.restitution / base.restitution, r, 1e-4)) {
+          physBad.push(`${b.form}/${b.element}: m×${(b.mass / base.mass).toFixed(3)} µ×${(b.friction / base.friction).toFixed(3)} e×${(b.restitution / base.restitution).toFixed(3)}`)
+        }
+      }
+    }
+    const cubeRow = phys.rows[0]
+    check(
+      'materials: wood is light (×0.55), ice slippery (friction ×0.08), metal heavy with a low bounce (×3, ×0.35), for every shape',
+      physBad.length === 0 && cubeRow[1].mass < cubeRow[0].mass && cubeRow[3].mass > cubeRow[0].mass && cubeRow[2].friction < 0.1 && cubeRow[3].restitution === Math.min(...cubeRow.map((b) => b.restitution)),
+      physBad.join(' · ') || cubeRow.map((b) => `${b.element} ${b.mass.toFixed(3)}kg µ${b.friction.toFixed(3)} e${b.restitution.toFixed(3)}`).join(' | '),
+    )
+    check(
+      'materials: only wood is flagged flammable (used by fire later)',
+      phys.rows.flat().every((b) => b.flammable === (b.element === 'wood')),
+    )
+
+    // ---- 3. Ice draws from its own transparent instanced mesh per shape ----
+    await sleep(500) // pop-in done
+    const rinfo = await ev((ids) => ids.map((id) => ({ id, el: window.__playground.debugSnapshot().bodies.find((b) => b.id === id).element, r: window.__playground.debugBodyRender(id) })), phys.ids)
+    const bucketOk = rinfo.every(({ el, r }) => {
+      const ice = el === 'ice'
+      return r.ice === ice && r.bucket.endsWith(':ice') === ice && r.transparent === ice && r.renderOrder === (ice ? 1 : 0) && r.aMat[0] === ELS.indexOf(el)
+    })
+    const iceLook = (await ev(() => window.__playground.debugElementLooks())).looks.ice
+    check(
+      'materials: ice has its own transparent instanced mesh per shape (depth-write on, drawn after the opaque shapes); the rest share the opaque meshes',
+      bucketOk && new Set(rinfo.filter((x) => x.el === 'ice').map((x) => x.r.bucket)).size === 3 && iceLook.transparent && iceLook.depthWrite,
+      rinfo.map((x) => `${x.el}:${x.r.bucket}/t${+x.r.transparent}/o${x.r.renderOrder}/m${x.r.aMat[0]}`).join(' '),
+    )
+    // No flicker: two fresh frames read the same pixels on the ice bodies.
+    const iceIds = rinfo.filter((x) => x.el === 'ice').map((x) => x.id)
+    const icePts = await ev((ids) => {
+      const e = window.__playground
+      const s = e.debugSnapshot()
+      return ids.map((id) => {
+        const b = s.bodies.find((x) => x.id === id)
+        return e.debugProject(b.pos[0], b.pos[1], b.pos[2])
+      })
+    }, iceIds)
+    const px1 = await ev((p) => window.__playground.debugReadPixels(p), icePts)
+    const px2 = await ev((p) => window.__playground.debugReadPixels(p), icePts)
+    check('materials: ice renders identically on consecutive frames (no sorting flicker)', JSON.stringify(px1) === JSON.stringify(px2), JSON.stringify(px1))
+
+    // ---- 4. Appearance: values, contrast, coarse render, live switch, glow, screenshots ----
+    await fresh()
+    const rowIds = await ev(() => {
+      const e = window.__playground
+      e.resetCamera()
+      return ['standard', 'wood', 'ice', 'metal'].map((el, i) => e.debugSpawnAt('cube', -2.4 + i * 1.6, 0.475, 1.0, 0, el))
+    })
+    await ev(() => window.__playground.debugAdvance(0.6))
+    await sleep(700)
+    // Every program the materials need is compiled by now (opaque + ice).
+    const programs0 = (await ev(() => {
+      const e = window.__playground
+      e.debugReadPixels([[1, 1]])
+      return e.debugElementLooks()
+    })).programs
+    const looksBad = []
+    const contrastBad = []
+    const contrastInfo = []
+    const renderBad = []
+    const renderInfo = []
+    let programsSeen = []
+    for (const theme of THEME_IDS) {
+      const r = await ev(([theme, ids]) => {
+        const e = window.__playground
+        e.setTheme(theme)
+        const s = e.debugSnapshot()
+        const pts = ids.map((id) => {
+          const b = s.bodies.find((x) => x.id === id)
+          return e.debugProject(b.pos[0], b.pos[1], b.pos[2])
+        })
+        // Background: the floor between the bodies and the space above the arena.
+        const floor = e.debugProject(-1.6, 0, -1.2)
+        const sky = e.debugProject(0, 9.5, -6)
+        const px = e.debugReadPixels([...pts, floor, sky])
+        return { px, looks: e.debugElementLooks() }
+      }, [theme, rowIds])
+      programsSeen.push(r.looks.programs)
+      // a. Resolved values.
+      for (const el of ELS) {
+        const got = r.looks.looks[el]
+        const [tint, rough, metal, opacity] = EXPECTED_LOOKS[theme][el]
+        if (r.looks.theme !== theme || got.tint !== tint || !near(got.roughness, rough) || !near(got.metalness, metal) || !near(got.opacity, opacity)) {
+          looksBad.push(`${theme}/${el}: ${JSON.stringify(got)}`)
+        }
+      }
+      // b. Tint contrast: the four tints apart from each other and from the floor and background.
+      const tints = ELS.map((el) => hexRgb(r.looks.looks[el].tint))
+      let minPair = Infinity
+      let minBg = Infinity
+      for (let a = 0; a < 4; a++) {
+        for (let b = a + 1; b < 4; b++) minPair = Math.min(minPair, dE(tints[a], tints[b]))
+        minBg = Math.min(minBg, dE(tints[a], hexRgb(r.looks.floor)), dE(tints[a], hexRgb(r.looks.background)))
+      }
+      contrastInfo.push(`${theme} ${minPair.toFixed(1)}/${minBg.toFixed(1)}`)
+      if (minPair < 15 || minBg < 15) contrastBad.push(theme)
+      // c. Coarse render: the four centre pixels are distinct and off the background (loose: ΔE ≥ 8).
+      const samples = r.px.slice(0, 4)
+      const bg = r.px.slice(4)
+      let rPair = Infinity
+      let rBg = Infinity
+      for (let a = 0; a < 4; a++) {
+        for (let b = a + 1; b < 4; b++) rPair = Math.min(rPair, dE(samples[a], samples[b]))
+        for (const p of bg) rBg = Math.min(rBg, dE(samples[a], p))
+      }
+      renderInfo.push(`${theme} ${rPair.toFixed(1)}/${rBg.toFixed(1)}`)
+      if (rPair < 8 || rBg < 8) renderBad.push(`${theme}: ${JSON.stringify(r.px)}`)
+      // f. One screenshot per theme for manual review (not asserted).
+      await sleep(150)
+      await page.screenshot({ path: path.join(OUT, `46-materials-${theme}.png`) })
+    }
+    check('appearance: resolved tint, roughness, metalness and opacity match for every theme × material', looksBad.length === 0, looksBad.join(' · '))
+    check('appearance: in every theme the four tints differ from each other and from the floor / background by ΔE ≥ 15', contrastBad.length === 0, contrastInfo.join(' · '))
+    check('appearance: coarse render: the four materials read as four distinct colours, none lost in the background', renderBad.length === 0, renderInfo.join(' · ') + (renderBad.length ? ' — ' + renderBad.join(' | ') : ''))
+    // d. Live switch back with bodies present: uniforms follow, no program is compiled.
+    const live = await ev(() => {
+      const e = window.__playground
+      e.setTheme('neon')
+      e.debugReadPixels([[1, 1]])
+      const neon = e.debugElementLooks()
+      e.setTheme('industrial')
+      e.debugReadPixels([[1, 1]])
+      return { neon, industrial: e.debugElementLooks() }
+    })
+    programsSeen.push(live.neon.programs, live.industrial.programs)
+    check(
+      'appearance: live theme switches retune the material uniforms without compiling a shader (programs unchanged)',
+      live.neon.looks.metal.metalness === 0.72 && live.industrial.looks.metal.metalness === 0.7 && live.neon.looks.ice.opacity === 0.66 && live.industrial.looks.ice.opacity === 0.8 && programsSeen.every((n) => n === programs0),
+      `programs ${programs0} → ${programsSeen.join(',')}`,
+    )
+    // e. Metal glow: emissive intensity against the smoothstep curve (the sim is frozen so T holds).
+    const glowRows = await ev(([metalId, woodId]) => {
+      const e = window.__playground
+      e.setFrozen(true)
+      const ts = [0, 0.1, 0.3, 0.31, 0.4, 0.5, 0.6, 0.65, 0.7, 0.8, 0.9, 0.95, 1]
+      const rows = ts.map((t) => {
+        e.setTemp(metalId, t)
+        return [t, e.debugBodyRender(metalId).emissive]
+      })
+      e.setTemp(woodId, 1)
+      const wood = e.debugBodyRender(woodId).emissive
+      e.setTemp(metalId, 0)
+      e.setTemp(woodId, 0)
+      e.setFrozen(false)
+      return { rows, wood, max: e.debugElementLooks().glowMax }
+    }, [rowIds[3], rowIds[1]])
+    const glowBad = glowRows.rows.filter(([t, em]) => !near(em, smooth(t) * glowRows.max, 1e-4))
+    const mono = glowRows.rows.every(([, em], i, a) => i === 0 || em >= a[i - 1][1])
+    check(
+      'appearance: metal glow is 0 up to T = 0.3 and rises by smoothstep to the maximum at T = 1 (other materials never glow)',
+      glowBad.length === 0 && mono && glowRows.rows[2][1] === 0 && near(glowRows.rows[12][1], glowRows.max, 1e-6) && glowRows.wood === 0,
+      glowRows.rows.map(([t, em]) => `${t}:${em.toFixed(3)}`).join(' ') + ` wood@1:${glowRows.wood}`,
+    )
+
+    // ---- 5. Heat: stacks, the floor, sleeping, contacts ----
+    await fresh()
+    // A 4-cube stack, bottom pinned at T = 1. One debugAdvance(0.1) = 6 steps = exactly one heat tick.
+    const stack = async (el) =>
+      ev((el) => {
+        const e = window.__playground
+        e.clearAll()
+        e.debugAdvance(0.3)
+        const ids = [0, 1, 2, 3].map((i) => e.debugSpawnAt('cube', 0, 0.475 + i * 0.951, 0, 0, el))
+        e.debugAdvance(2.5)
+        const asleep = () => ids.every((id) => e.debugSnapshot().bodies.find((b) => b.id === id).sleeping)
+        const sleepingBefore = asleep()
+        const contactsBefore = ids.map((id) => e.debugContacts(id))
+        e.debugAdvance(2) // two more seconds asleep: the manifolds are still there
+        const contactsLater = ids.map((id) => e.debugContacts(id))
+        e.pinTemp(ids[0], 1)
+        let ticks = 0
+        while (ticks < 400 && e.getTemp(ids[3]) < 0.3) {
+          e.debugAdvance(0.1)
+          ticks++
+        }
+        const temps = ids.map((id) => e.getTemp(id))
+        return { ids, ticks, temps, sleepingBefore, sleepingAfter: asleep(), contactsBefore, contactsLater }
+      }, el)
+    const wood = await stack('wood')
+    const metal = await stack('metal')
+    const ratio = wood.ticks / metal.ticks
+    check(
+      `heat: a pinned stack heats its top to 0.3 ${ratio.toFixed(2)}× faster in metal than in wood (3.5–6.5×)`,
+      ratio >= 3.5 && ratio <= 6.5 && wood.ticks < 400,
+      `wood ${(wood.ticks * 0.1).toFixed(1)} s, metal ${(metal.ticks * 0.1).toFixed(1)} s · temps wood ${wood.temps.map((t) => t.toFixed(2)).join('/')} metal ${metal.temps.map((t) => t.toFixed(2)).join('/')}`,
+    )
+    check(
+      'heat: sleeping bodies heat up without waking (both stacks asleep before and after)',
+      wood.sleepingBefore && wood.sleepingAfter && metal.sleepingBefore && metal.sleepingAfter && wood.temps[3] >= 0.3 && metal.temps[3] >= 0.3,
+    )
+    // Sleeping islands keep their contact manifolds; the contact set heat uses matches them exactly.
+    const manifoldView = (c) => c.pairs.filter((p) => p.other !== 'static' && p.solver > 0).map((p) => p.other).sort((a, b) => a - b).join(',')
+    const manifoldsKept = [wood, metal].every((st) =>
+      st.contactsBefore.every((c, i) => c.sleeping && manifoldView(c) !== '' && manifoldView(c) === manifoldView(st.contactsLater[i]) && JSON.stringify(c.pairs) === JSON.stringify(st.contactsLater[i].pairs) && c.touching.join(',') === manifoldView(c)),
+    )
+    check(
+      'heat: sleeping islands keep their contact manifolds (unchanged after 2 s asleep), and the touching sets match them exactly',
+      manifoldsKept,
+      wood.contactsBefore.map((c) => `${c.id}[${c.pairs.map((p) => `${p.other}:${p.contacts}/${p.solver}`).join(' ')}]→${c.touching.join(',')}`).join(' '),
+    )
+    // The floor: a lone hot block on it loses heat only by cooling (the floor neither gains nor removes any).
+    const floorCase = await ev(() => {
+      const e = window.__playground
+      e.clearAll()
+      e.debugAdvance(0.3)
+      const id = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'metal')
+      e.debugAdvance(1.5)
+      const contacts = e.debugContacts(id)
+      e.setTemp(id, 0.8)
+      e.debugAdvance(1) // exactly 10 heat ticks
+      return { t: e.getTemp(id), contacts }
+    })
+    const floorExpected = 0.8 * Math.exp(-0.05 * 0.1 * 10)
+    check(
+      'heat: the floor never gains or removes heat (a hot block resting on it only cools)',
+      near(floorCase.t, floorExpected, 1e-9) && floorCase.contacts.pairs.some((p) => p.other === 'static' && p.solver > 0) && floorCase.contacts.touching.length === 0,
+      `T ${floorCase.t.toFixed(6)} vs ${floorExpected.toFixed(6)} · ${JSON.stringify(floorCase.contacts)}`,
+    )
+    // Bounding-box-only and inactive-point pairs don't conduct.
+    const gaps = await ev(() => {
+      const e = window.__playground
+      e.clearAll()
+      e.debugAdvance(0.3)
+      const hot = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'metal')
+      const g04 = e.debugSpawnAt('cube', 0.95 + 0.04, 0.475, 0, 0, 'metal') // boxes overlap, no contact points
+      const g02 = e.debugSpawnAt('cube', -0.95 - 0.02, 0.475, 0, 0, 'metal') // contact points, none active
+      const touch = e.debugSpawnAt('cube', 0, 0.475, 0.951, 0, 'metal') // touching
+      e.debugAdvance(1.5)
+      const c = e.debugContacts(hot)
+      e.pinTemp(hot, 1)
+      e.debugAdvance(1)
+      return { c, g04: e.getTemp(g04), g02: e.getTemp(g02), touch: e.getTemp(touch), ids: { g04, g02, touch } }
+    })
+    const pairOf = (id) => gaps.c.pairs.find((p) => p.other === id)
+    check(
+      'heat: only pairs with an active contact point conduct (a bounding-box-only pair and an inactive-point pair stay cold)',
+      pairOf(gaps.ids.g04)?.contacts === 0 && pairOf(gaps.ids.g02)?.solver === 0 && gaps.g04 === 0 && gaps.g02 === 0 && gaps.touch > 0.5,
+      JSON.stringify({ pairs: gaps.c.pairs, touching: gaps.c.touching, g04: gaps.g04, g02: gaps.g02, touch: gaps.touch.toFixed(3) }),
+    )
+
+    // ---- 6. Ice melting ----
+    await fresh()
+    const meltIds = await ev(() => {
+      const e = window.__playground
+      // A cylinder rests on the ice (narrower than the block, so it never overhangs
+      // onto the neighbour); a cube touches the ice from the side; another is far away.
+      const ice = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'ice')
+      const top = e.debugSpawnAt('cylinder', 0, 0.95 + 0.62, 0, 0, 'standard')
+      const side = e.debugSpawnAt('cube', 0.96, 0.475, 0, 0, 'standard')
+      const far = e.debugSpawnAt('cube', -3, 0.475, -1, 0, 'standard')
+      e.debugAdvance(3)
+      return { ice, top, side, far }
+    })
+    await sleep(700) // pop-in finished, so instance scales are the bodies' own
+    const sleepState = () =>
+      ev((ids) => {
+        const s = window.__playground.debugSnapshot()
+        return Object.fromEntries(Object.entries(ids).map(([k, id]) => [k, s.bodies.find((b) => b.id === id)?.sleeping ?? 'gone']))
+      }, meltIds)
+    const before = await sleepState()
+    const meltAudio0 = await ev(() => window.__audio.meltCues)
+    // The page keeps stepping in real time between these calls, so step times come
+    // from the melt log's simulation clock, relative to the pin.
+    const pinnedAt = await ev((ids) => {
+      const e = window.__playground
+      e.pinTemp(ids.ice, 1)
+      return e.debugSnapshot().simTime
+    }, meltIds)
+    const steps = []
+    let wokeAfterFirst = null
+    let settledAfterFirst = null
+    // Steps are ≥ 0.6 s apart; each call advances one heat tick (the page's own frames may
+    // add a few more), so every new log entry is picked up, with the mesh read right after.
+    let seen = 0
+    for (let call = 0; call < 80 && !(steps.length && steps[steps.length - 1].dissolved); call++) {
+      const r = await ev((ids) => {
+        const e = window.__playground
+        e.debugAdvance(0.1)
+        return { log: e.debugSnapshot().heat.meltLog, render: e.debugBodyRender(ids.ice) }
+      }, meltIds)
+      if (r.log.length <= seen) continue
+      const added = r.log.slice(seen)
+      seen = r.log.length
+      added.forEach((entry, i) => steps.push({ since: entry.time - pinnedAt, ...entry, render: i === added.length - 1 ? r.render : null }))
+      if (!wokeAfterFirst) {
+        // Right after the first step, and again once the cylinder has settled onto the
+        // smaller block: the side neighbour Rapier woke went straight back to sleep.
+        await ev(() => window.__playground.debugAdvance(2 / 60))
+        wokeAfterFirst = await sleepState()
+        await ev(() => window.__playground.debugAdvance(0.4))
+        settledAfterFirst = await sleepState()
+      }
+    }
+    await ev(() => window.__playground.debugAdvance(0.6))
+    await sleep(500)
+    const after = await sleepState()
+    const meltAudio1 = await ev(() => window.__audio.meltCues)
+    const scaleOk = steps.every((st, i) => {
+      const prev = i === 0 ? [0.475, 0.475, 0.475] : steps[i - 1].dims
+      return st.dims.every((d, k) => near(d / prev[k], 0.85, 1e-9)) && st.collider.every((c, k) => near(c, st.dims[k], 1e-5))
+    })
+    const meshOk = steps.filter((st) => !st.dissolved).every((st) => st.render && st.render.visualExtent.every((v, k) => near(v, st.render.colliderExtent[k], 2e-4)))
+    check(
+      'ice: a hot block melts in exactly 5 shrink steps (×0.85 each, centred) and then dissolves',
+      steps.length === 5 && steps.map((s) => s.step).join() === '1,2,3,4,5' && steps.slice(0, 4).every((s) => !s.dissolved) && steps[4].dissolved && after.ice === 'gone' && scaleOk,
+      steps.map((s) => `#${s.step}@${s.since.toFixed(2)}s ${s.dims[0].toFixed(4)}${s.dissolved ? ' dissolved' : ''}`).join(' · '),
+    )
+    check(
+      'ice: progress builds at (T − 0.4) × 0.5 per second: one step per 20% (every ~0.67 s at T = 1)',
+      steps.length === 5 && steps.every((s, i) => Math.abs(s.since - (i + 1) * (0.2 / 0.3)) <= 0.1001),
+      steps.map((s) => s.since.toFixed(2)).join(', ') + ' s after pinning',
+    )
+    check(
+      'ice: collider and mesh are rebuilt together at every step (instance scale × geometry = collider size)',
+      meshOk && steps.slice(0, 4).every((s) => s.render),
+      steps.filter((s) => s.render).map((s) => `${s.render.visualExtent[0].toFixed(4)}=${s.render.colliderExtent[0].toFixed(4)}`).join(' '),
+    )
+    // The first step is the controlled case. Later, the tall cylinder on an ever smaller
+    // block may topple and knock things over (real physics), so only the far body is
+    // checked there.
+    check(
+      'ice: a melt step wakes only the ice and what rests on it (the neighbour beside it and a far body stay asleep)',
+      Object.values(before).every((v) => v === true) &&
+        wokeAfterFirst?.ice === false && wokeAfterFirst.top === false && wokeAfterFirst.side === true && wokeAfterFirst.far === true &&
+        settledAfterFirst?.side === true && settledAfterFirst.far === true &&
+        steps[0]?.woken.join() === `${meltIds.ice},${meltIds.top}` &&
+        steps.every((s) => s.woken[0] === meltIds.ice && !s.woken.includes(meltIds.far)) && after.far === true,
+      JSON.stringify({ before, wokeAfterFirst, settledAfterFirst, after, woken: steps.map((s) => s.woken.join('+')) }),
+    )
+    check('ice: melt steps hiss through the audio pool (rate-limited)', meltAudio1 - meltAudio0 >= 1 && meltAudio1 - meltAudio0 <= 5, `${meltAudio1 - meltAudio0} hiss(es) for 5 steps`)
+    // Two blocks stepping on the same tick: one hiss.
+    await fresh()
+    const twin = await ev(() => {
+      const e = window.__playground
+      const a = e.debugSpawnAt('cube', -1.5, 0.475, 0, 0, 'ice')
+      const b = e.debugSpawnAt('cube', 1.5, 0.475, 0, 0, 'ice')
+      e.debugAdvance(1)
+      const n0 = window.__audio.meltCues
+      e.pinTemp(a, 1)
+      e.pinTemp(b, 1)
+      let ticks = 0
+      while (e.debugSnapshot().heat.meltLog.length < 2 && ticks < 30) {
+        e.debugAdvance(0.1)
+        ticks++
+      }
+      const log = e.debugSnapshot().heat.meltLog
+      return { steps: log.length, sameTime: log.length === 2 && log[0].time === log[1].time, hisses: window.__audio.meltCues - n0 }
+    })
+    check('ice: two blocks melting on the same tick make one hiss', twin.steps === 2 && twin.sameTime && twin.hisses === 1, JSON.stringify(twin))
+
+    // ---- 7. Sleep, freeze, clear ----
+    await fresh()
+    const pile = await ev(() => {
+      const e = window.__playground
+      const kinds = ['cube', 'sphere', 'cylinder']
+      const els = ['standard', 'wood', 'ice', 'metal']
+      for (let i = 0; i < 16; i++) e.debugSpawnAt(kinds[i % 3], ((i % 4) - 1.5) * 1.05, 0.6 + Math.floor(i / 4) * 1.05, ((i * 7) % 3 - 1) * 0.4, i * 0.4, els[i % 4])
+      // Low-friction ice rolls for a while, so give the pile up to 20 s to settle, then hold 2 s more.
+      let settle = 0
+      while (settle < 20 && e.debugSnapshot().bodies.some((b) => !b.sleeping)) { e.debugAdvance(1); settle++ }
+      const s1 = e.debugSnapshot()
+      e.debugAdvance(2)
+      const s2 = e.debugSnapshot()
+      return { n: s1.bodies.length, settle, asleep1: s1.bodies.filter((b) => b.sleeping).length, asleep2: s2.bodies.filter((b) => b.sleeping).length, ticks: s2.heat.ticks - s1.heat.ticks, hot: s2.bodies.filter((b) => b.temp > 0).length }
+    })
+    check('heat: a settled cold pile of mixed materials still sleeps (heat ticks keep running)', pile.n === 16 && pile.asleep1 === 16 && pile.asleep2 === 16 && pile.ticks === 20 && pile.hot === 0, JSON.stringify(pile))
+    const freeze = await ev(async () => {
+      const e = window.__playground
+      e.clearAll()
+      e.debugAdvance(0.3)
+      const m = e.debugSpawnAt('cube', -1.5, 0.475, 0, 0, 'metal')
+      const ice = e.debugSpawnAt('cube', 1.5, 0.475, 0, 0, 'ice')
+      e.debugAdvance(1)
+      e.setTemp(m, 0.8)
+      e.pinTemp(ice, 1)
+      e.debugAdvance(0.3)
+      const melt0 = e.debugSnapshot().bodies.find((b) => b.id === ice).melt
+      e.setFrozen(true)
+      const t0 = e.getTemp(m)
+      const ticks0 = e.debugSnapshot().heat.ticks
+      await new Promise((r) => setTimeout(r, 1000)) // real time passes while frozen
+      e.debugAdvance(1) // so does forced stepping
+      const s = e.debugSnapshot()
+      const frozen = { t: e.getTemp(m), ticks: s.heat.ticks, melt: s.bodies.find((b) => b.id === ice).melt }
+      e.setFrozen(false)
+      e.debugAdvance(0.5)
+      const s2 = e.debugSnapshot()
+      return { t0, ticks0, melt0, frozen, thawed: { t: e.getTemp(m), melt: s2.bodies.find((b) => b.id === ice).melt } }
+    })
+    check(
+      'heat: Freeze pauses heat ticks and melting (cooling and melt resume on thaw)',
+      freeze.frozen.t === freeze.t0 && freeze.frozen.ticks === freeze.ticks0 && freeze.frozen.melt === freeze.melt0 && freeze.melt0 > 0 && freeze.thawed.t < freeze.t0 && freeze.thawed.melt > freeze.melt0,
+      JSON.stringify(freeze),
+    )
+    const cleared = await ev(() => {
+      const e = window.__playground
+      e.clearAll()
+      e.debugAdvance(0.2)
+      const s = e.debugSnapshot()
+      const id = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'metal')
+      const b = e.debugSnapshot().bodies.find((x) => x.id === id)
+      return { bodies: s.bodies.length, meltLog: s.heat.meltLog.length, counter: s.heat.counter, fresh: [b.temp, b.pin, b.melt, b.meltSteps, b.glow] }
+    })
+    check('heat: Clear All resets everything (no bodies, no melt log, new bodies cold)', cleared.bodies === 0 && cleared.meltLog === 0 && cleared.fresh.join() === '0,,0,0,0', JSON.stringify(cleared))
+
+    // ---- 8. Save / load and Puzzle stash ----
+    await fresh()
+    const saved = await ev(() => {
+      const e = window.__playground
+      const ids = ['standard', 'wood', 'ice', 'metal'].map((el, i) => e.debugSpawnAt(i % 2 ? 'sphere' : 'cube', -2.4 + i * 1.6, 0.5, 0, 0, el))
+      e.debugAdvance(2)
+      e.setTemp(ids[3], 0.9)
+      e.pinTemp(ids[1], 0.7)
+      e.pinTemp(ids[2], 1)
+      e.debugAdvance(0.8) // one melt step on the ice
+      const s = e.debugSnapshot()
+      const scene = e.serializeScene()
+      const n = e.loadScene(JSON.parse(JSON.stringify(scene)))
+      e.debugAdvance(0.5)
+      const s2 = e.debugSnapshot()
+      const legacy = JSON.parse(JSON.stringify(scene))
+      for (const b of legacy.bodies) delete b.element
+      e.loadScene(legacy)
+      const s3 = e.debugSnapshot()
+      e.setFrozen(false)
+      return {
+        n,
+        before: s.bodies.map((b) => [b.element, +b.temp.toFixed(2), b.pin, b.meltSteps]),
+        savedElements: scene.bodies.map((b) => b.element),
+        after: s2.bodies.map((b) => [b.element, b.temp, b.pin, b.melt, b.meltSteps, b.glow]),
+        legacy: s3.bodies.map((b) => b.element),
+      }
+    })
+    check(
+      'save / load round-trips the material; temperature, pins and melt progress start over (cold)',
+      saved.n === 4 && saved.savedElements.join() === 'standard,wood,ice,metal' && saved.after.map((b) => b[0]).join() === 'standard,wood,ice,metal' && saved.after.every((b) => b[1] === 0 && b[2] === null && b[3] === 0 && b[4] === 0 && b[5] === 0) && saved.before[2][3] >= 1 && saved.before[1][2] === 0.7,
+      JSON.stringify(saved),
+    )
+    check('save / load: older saves without a material load as Standard', saved.legacy.length === 4 && saved.legacy.every((e) => e === 'standard'))
+    const pz4 = await ev(async () => {
+      const e = window.__playground
+      e.clearAll()
+      e.debugAdvance(0.3)
+      const ids = ['standard', 'wood', 'ice', 'metal'].map((el, i) => e.debugSpawnAt('cube', -2.4 + i * 1.6, 0.475, 0, 0, el))
+      e.debugAdvance(1.5)
+      e.setTemp(ids[3], 0.9)
+      e.pinTemp(ids[0], 0.6)
+      const ticks0 = e.debugSnapshot().heat.ticks
+      e.enterPuzzle(0)
+      e.debugAdvance(1.5)
+      const inPuzzle = e.debugSnapshot()
+      const puzzleBodies = inPuzzle.bodies.map((b) => [b.element, b.bucket, b.temp])
+      e.exitPuzzle()
+      const back = e.debugSnapshot()
+      e.setFrozen(false)
+      return {
+        ticksDuring: inPuzzle.heat.ticks - ticks0,
+        puzzleBodies,
+        stash: inPuzzle.stashCount,
+        back: back.bodies.map((b) => [b.element, b.temp, b.pin]),
+      }
+    })
+    check(
+      'puzzle: entering stashes the materials and pauses heat; exiting restores them, cold',
+      pz4.ticksDuring === 0 && pz4.stash === 4 && pz4.puzzleBodies.every(([el, bucket, t]) => el === 'standard' && !bucket.endsWith(':ice') && t === 0) && pz4.back.map((b) => b[0]).join() === 'standard,wood,ice,metal' && pz4.back.every((b) => b[1] === 0 && b[2] === null),
+      JSON.stringify(pz4),
+    )
+
+    // ---- 9. Benchmark: one heat tick with 150 hot bodies ----
+    await fresh()
+    const bench = await ev(() => {
+      const e = window.__playground
+      const kinds = ['cube', 'sphere', 'cylinder']
+      const els = ['standard', 'wood', 'ice', 'metal']
+      for (let i = 0; i < 150; i++) {
+        e.debugSpawnAt(kinds[i % 3], ((i % 6) - 2.5) * 1.0, 0.6 + Math.floor(i / 30) * 1.0, ((Math.floor(i / 6) % 5) - 2) * 1.0, 0, els[i % 4])
+      }
+      e.debugAdvance(3)
+      for (const b of e.debugSnapshot().bodies) e.setTemp(b.id, 0.5)
+      return e.debugHeatBench(400)
+    })
+    check(
+      `heat: one tick with ${bench.bodies} hot bodies averages ${(bench.avg * 1000).toFixed(0)} µs (< 0.5 ms)`,
+      bench.bodies === 150 && bench.hot === 150 && bench.avg < 0.5,
+      `${bench.pairs} touching pairs, ${bench.ticks} ticks: avg ${bench.avg.toFixed(3)} ms, p95 ${bench.p95.toFixed(3)} ms, max ${bench.max.toFixed(3)} ms (per tick, 10-tick batches)`,
+    )
+    console.log(`BENCH heat tick: ${bench.bodies} bodies (${bench.hot} hot), ${bench.pairs} pairs — avg ${bench.avg.toFixed(3)} ms · p95 ${bench.p95.toFixed(3)} ms · max ${bench.max.toFixed(3)} ms`)
+
+    await ev(() => {
+      const e = window.__playground
+      e.setDestructible(true)
+      e.clearAll()
+    })
+    await sleep(400)
+  }
+
+  // ---- Pass 4A-1 layout: material chip and picker at 360×740 and 740×360 ----
+  for (const vp of [
+    { name: '360x740 portrait', width: 360, height: 740 },
+    { name: '740x360 landscape', width: 740, height: 360 },
+  ]) {
+    const ctx4 = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, deviceScaleFactor: 2, isMobile: true, hasTouch: true })
+    const p4 = await ctx4.newPage()
+    const p4Errors = []
+    p4.on('pageerror', (e) => p4Errors.push(String(e)))
+    await p4.goto(URL)
+    await p4.waitForFunction(() => !!window.__playground, null, { timeout: 60000 })
+    await sleep(600)
+    const row = await p4.evaluate(() => {
+      const chip = document.querySelector('[data-testid="material-chip"]')
+      const deck = chip.closest('.hud-panel').getBoundingClientRect()
+      const items = [...chip.parentElement.children].map((el) => el.getBoundingClientRect())
+      const c = chip.getBoundingClientRect()
+      return {
+        n: items.length,
+        oneRow: items.every((b) => Math.abs(b.top - items[0].top) < 1),
+        inside: items.every((b) => b.left >= deck.left - 0.5 && b.right <= deck.right + 0.5),
+        minW: Math.min(...items.map((b) => b.width)),
+        minH: Math.min(...items.map((b) => b.height)),
+        chip: [c.width, c.height],
+        clipped: [...chip.parentElement.querySelectorAll('span')].some((el) => el.scrollWidth > el.clientWidth + 1),
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      }
+    })
+    check(
+      `materials layout: switch, material chip and 4 spawn buttons share one row, nothing clipped, at ${vp.name}`,
+      row.n === 6 && row.oneRow && row.inside && row.minW >= 44 && row.minH >= 44 && !row.clipped && !row.overflowX,
+      JSON.stringify(row),
+    )
+    await p4.tap('[data-testid="material-chip"]')
+    await sleep(400)
+    const sh = await p4.evaluate(() => {
+      const s = document.querySelector('[data-testid="material-sheet"]')
+      if (!s) return null
+      const r = s.getBoundingClientRect()
+      const hud = document.querySelector('header .hud-panel').getBoundingClientRect()
+      const deck = document.querySelector('[data-testid="material-chip"]').closest('.hud-panel').getBoundingClientRect()
+      const cards = [...s.querySelectorAll('[role="radio"]')]
+      const boxes = cards.map((c) => c.getBoundingClientRect())
+      return {
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        hudBottom: hud.bottom,
+        deckTop: deck.top,
+        cards: cards.length,
+        inside: boxes.every((b) => b.left >= r.left && b.right <= r.right && b.bottom <= r.bottom && b.height >= 44),
+        clipped: cards.some((c) => [...c.querySelectorAll('span')].some((el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1)),
+      }
+    })
+    check(
+      `materials layout: the picker sits between the HUD and the deck with 4 unclipped cards at ${vp.name}`,
+      sh && sh.cards === 4 && sh.inside && !sh.clipped && sh.left >= 8 && sh.right <= vp.width - 8 && sh.top >= sh.hudBottom && sh.bottom <= sh.deckTop,
+      JSON.stringify(sh),
+    )
+    await p4.screenshot({ path: path.join(OUT, `47-materials-sheet-${vp.width}x${vp.height}.png`) })
+    await p4.tap('[data-testid="material-metal"]')
+    await sleep(350)
+    await p4.evaluate(() => window.__playground.debugQueueSpawns([[0, 0.6, 0]]))
+    await p4.tap('button[aria-label="Spawn Sphere"]')
+    await sleep(400)
+    const made = await p4.evaluate(() => ({
+      chip: document.querySelector('[data-testid="material-chip"]').dataset.element,
+      sheet: !!document.querySelector('[data-testid="material-sheet"]'),
+      bodies: window.__playground.debugSnapshot().bodies.map((b) => `${b.form}/${b.element}`),
+    }))
+    check(`materials layout: picking Metal there spawns metal at ${vp.name}`, made.chip === 'metal' && !made.sheet && made.bodies.join() === 'sphere/metal' && p4Errors.length === 0, JSON.stringify(made) + p4Errors.join(' | '))
+    await ctx4.close()
   }
 
   // ---- Viewport: no page scroll / overscroll ----

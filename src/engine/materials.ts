@@ -6,27 +6,85 @@ import * as THREE from 'three'
  * add the sci-fi touches: neon self-glow, fresnel rims, and anti-aliased grids.
  */
 
-/** Neon body material: instance colour feeds a faint self-glow plus a fresnel rim. */
-export function createShapeMaterial(): THREE.MeshStandardMaterial {
+/** Uniforms shared by the opaque and the ice body materials (a theme retunes them live). */
+export interface ShapeUniforms {
+  uGlow: { value: number }
+  uRim: { value: number }
+  /** Per-element roughness, metalness and self-lit sheen, indexed by ELEMENT_INDEX. */
+  uElemRough: { value: number[] }
+  uElemMetal: { value: number[] }
+  uElemSheen: { value: number[] }
+  uGrain: { value: number }
+  /** Emissive intensity of a fully hot metal body. */
+  uGlowMax: { value: number }
+}
+
+/**
+ * Neon body material: instance colour feeds a faint self-glow plus a fresnel rim.
+ *
+ * Elements are per instance, through the `aMat` attribute (element index, glow
+ * 0…1, wet sheen 0…1). Roughness, metalness and sheen are read from uniform
+ * arrays indexed by the element, and the tint is already in the instance colour,
+ * so one program serves every element and a theme switch only changes uniform
+ * values. Wood adds a procedural grain; hot metal glows; melting ice turns glossy.
+ */
+export function createShapeMaterial(uniforms: ShapeUniforms, options: { transparent?: boolean } = {}): THREE.MeshStandardMaterial {
   const material = new THREE.MeshStandardMaterial({
     roughness: 0.36,
     metalness: 0.12,
+    transparent: !!options.transparent,
+    // Ice still writes depth: it is drawn after every opaque shape (so those show
+    // through it), and its own instances occlude each other instead of blending
+    // in an order that would flicker as the camera moves.
+    depthWrite: true,
   })
   // Uniform objects are shared with the compiled shader, so themes can retune them live.
-  const uniforms = { uGlow: { value: 0.16 }, uRim: { value: 0.55 } }
   material.userData.uniforms = uniforms
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms)
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec3 aMat;\nvarying vec3 vMat;\nvarying vec3 vObjPos;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvMat = aMat;\nvObjPos = position;')
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform float uGlow;\nuniform float uRim;')
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uGlow;
+        uniform float uRim;
+        uniform float uElemRough[4];
+        uniform float uElemMetal[4];
+        uniform float uElemSheen[4];
+        uniform float uGrain;
+        uniform float uGlowMax;
+        varying vec3 vMat;
+        varying vec3 vObjPos;`,
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        int elem = int(vMat.x + 0.5);
+        float wet = vMat.z;
+        if (elem == 1) {
+          // Wood: soft growth rings, warped a little so they don't read as stripes.
+          float ring = sin(vObjPos.y * 36.0 + sin(vObjPos.x * 5.0 + vObjPos.z * 3.0) * 2.4);
+          diffuseColor.rgb *= 1.0 - uGrain * (0.5 + 0.5 * ring);
+        }`,
+      )
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = mix(uElemRough[elem], 0.04, wet * 0.85);')
+      .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = uElemMetal[elem];')
       .replace(
         '#include <emissivemap_fragment>',
         `#include <emissivemap_fragment>
         float rim = pow(1.0 - saturate(dot(normal, normalize(vViewPosition))), 3.0);
-        totalEmissiveRadiance += diffuseColor.rgb * (uGlow + rim * uRim);`,
+        totalEmissiveRadiance += diffuseColor.rgb * (uGlow + rim * uRim + uElemSheen[elem] * (0.4 + rim));
+        // Hot metal: deep cherry red through orange to a bright yellow-orange as it heats.
+        float glow = vMat.y;
+        totalEmissiveRadiance += mix(vec3(1.0, 0.1, 0.02), vec3(1.0, 0.56, 0.16), glow * glow) * glow * uGlowMax;
+        // Melting ice: a thin water sheen along the silhouette.
+        totalEmissiveRadiance += vec3(0.55, 0.8, 1.0) * wet * (0.08 + rim * 0.4);`,
       )
   }
-  material.customProgramCacheKey = () => 'neon-shape-v1'
+  material.customProgramCacheKey = () => 'neon-shape-v2'
   return material
 }
 

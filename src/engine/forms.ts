@@ -10,7 +10,7 @@ import { CUBE_BEVEL, CUBE_SIZE, CYLINDER_HALF_HEIGHT, CYLINDER_RADIUS, SPHERE_RA
  * fragments and sliced halves of any size still cost one draw call per form.
  *
  * Local-frame conventions (the body origin is the local origin):
- *  - cube / nitro   rounded cube of CUBE_SIZE, centred
+ *  - cube / nitro   rounded cube, half size (x, y, z) (CUBE_SIZE / 2 unless melted), centred
  *  - box            cuboid with half extents (x, y, z), centred           (sliced cube halves)
  *  - sphere         radius x, centred
  *  - cylinder       radius x, half height y, axis = local Y, centred      (also short sliced pieces)
@@ -54,7 +54,6 @@ export function formVolume(f: Form): number {
   switch (f.type) {
     case 'cube':
     case 'nitro':
-      return CUBE_SIZE ** 3
     case 'box':
       return 8 * x * y * z
     case 'sphere':
@@ -120,8 +119,11 @@ export function formVisualScale(f: Form, out: THREE.Vector3): THREE.Vector3 {
   const { x, y, z } = f.d
   switch (f.type) {
     case 'cube':
-    case 'nitro':
-      return out.set(1, 1, 1)
+    case 'nitro': {
+      // The bucket geometry is a CUBE_SIZE cube; a melted cube is scaled down.
+      const h = CUBE_SIZE / 2
+      return out.set(x / h, y / h, z / h)
+    }
     case 'sphere':
     case 'hemisphere':
       return out.set(x, x, x)
@@ -216,8 +218,9 @@ export function createColliderDesc(R: typeof RAPIER, f: Form): RAPIER.ColliderDe
   switch (f.type) {
     case 'cube':
     case 'nitro': {
-      const h = CUBE_SIZE / 2 - CUBE_BEVEL
-      return R.ColliderDesc.roundCuboid(h, h, h, CUBE_BEVEL)
+      // Bevel scales with the cube (identical to the original at CUBE_SIZE).
+      const bevel = CUBE_BEVEL * (x / (CUBE_SIZE / 2))
+      return R.ColliderDesc.roundCuboid(x - bevel, y - bevel, z - bevel, bevel)
     }
     case 'box':
       return R.ColliderDesc.cuboid(x, y, z)

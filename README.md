@@ -4,6 +4,8 @@ A mobile-first, offline-ready 3D rigid-body sandbox tuned for Android phones. Sp
 
 You can also shake the phone (or press Tremor) for an earthquake, freeze time and orbit around the moment, save a scene and reload it later, and take a snapshot. Every sound is synthesised live, and four colour themes restyle the whole arena.
 
+Bodies can be made of **Standard**, **Wood**, **Ice** or **Metal**. Each material has its own weight, grip, bounce and look. Heat flows between touching bodies, hot metal glows, and hot ice shrinks step by step until it melts away.
+
 **Puzzle mode** swaps the sandbox for three slingshot levels: one heavy ball, one shot, and a red target block to knock off its pedestal. Pull the ball back, aim along the dashed arc, and let go. Clearing a level unlocks the next, and your progress is remembered. Your sandbox is kept in memory and comes back exactly as it was when you exit.
 
 **Stack:** React 19 · Tailwind CSS 4 · Lucide icons · Three.js · [Rapier](https://rapier.rs) (`@dimforge/rapier3d-compat`, WASM) · Vite + `vite-plugin-pwa`
@@ -24,7 +26,7 @@ To try it on an Android phone, open the dev server's network URL in Chrome. For 
 | **Boot** | `await RAPIER.init()` runs behind a loading spinner, and the simulation only mounts once the WASM runtime and the 3D bundle are both ready. A WebGL check and a retry path cover failures. |
 | **Arena** | 8 × 8 × 8 m glass box: lit floor with an anti-aliased glowing grid, fresnel glass walls and ceiling (the ceiling contains inverted gravity), a glowing edge frame, and one shadow-casting directional light. |
 | **HUD** | One row that never wraps, even at 360 px or on a short landscape screen. On the left, a compact `FPS • count/150` badge, plus a debris count and a recycle icon at the cap. On the right, 32 px **Mute**, **Freeze** and **Clear** buttons, each with a 44 px touch area. In Puzzle mode the same row shows the level chip (**L1 TOPPLE ⌄**, which opens the level select), the shot counter (**1/1**, labelled *Shots* on wider screens) and **Mute**, **Reset** and **Exit**. |
-| **Control deck** | Two thumb-height rows at the bottom. The top row picks the touch tool (**Grab · Camera · Slice**) and opens the **Forces**, **World** (Environment) and **Tools** drawers. The bottom row starts with the **Sandbox / Puzzle** switch, followed by the spawner (**Cube · Sphere · Cylinder · Nitro**): tap for one, hold to keep spawning. It fits a 360 px screen without overlap, and collapses to a single strip on short landscape screens. In Puzzle mode the deck is a single row: the switch, an instruction, and the **World** and **Tools** drawers. |
+| **Control deck** | Two thumb-height rows at the bottom. The top row picks the touch tool (**Grab · Camera · Slice**) and opens the **Forces**, **World** (Environment) and **Tools** drawers. The bottom row starts with the **Sandbox / Puzzle** switch, then the **material chip** (it shows the current material and opens the material picker), then the spawner (**Cube · Sphere · Cylinder · Nitro**): tap for one, hold to keep spawning. In any material other than Standard, the shape icons take that material's tint. It fits a 360 px screen without overlap, and collapses to a single strip on short landscape screens. In Puzzle mode the deck is a single row: the switch, an instruction, and the **World** and **Tools** drawers. |
 | **Touch tools** | *Grab*: one finger grabs, drags and flings bodies. *Camera*: one finger orbits. *Slice*: one finger draws a laser. Two-finger pinch zooms in every tool. |
 | **Shattering** | A hard enough impact (a ~6 m drop, a hard throw, or a nearby blast) shatters a shape into 4–6 faceted debris shards. Toggle it with **Destructible** in the Forces drawer. |
 | **Laser slicing** | Swipe in Slice mode to cut every shape the beam crosses: cubes become two prisms, spheres two hemispheres, and cylinders two shorter cylinders or two half-cylinders. The beam leaves a glowing trail and sparks. |
@@ -34,13 +36,15 @@ To try it on an Android phone, open the dev server's network URL in Chrome. For 
 | **Sound** | Procedural Web Audio, with no sample files:<br>• collisions: pentatonic tones, where heavy hits are low thuds and light hits are crisp ticks<br>• shatter: a crystalline burst<br>• slice: a whoosh plus a knife hiss<br>• Nitro: a sub-bass boom that rises in pitch along a chain<br>• singularities: a black-hole rumble and a pulsing repulsor hum<br>• tremor: an escalating rumble<br>• a shutter click for snapshots<br>The Mute state is remembered. |
 | **Tremor** | Shake the phone hard (more than 18 m/s² of linear acceleration) or press **Tremor**. Every body is woken, then horizontal gravity oscillates (`g_x = sin(2π·3.4·t)·6 m/s²`) for 1.2 s with small vertical bounces and a settling decay. It comes with a rumble and a `[40,60,40,80,50]` vibration pattern. |
 | **Themes** | **Industrial** (default): charcoal, hazard yellow, safety orange, concrete. **Neon Synth**: dark violet, hot pink, cyan, lime. **Pastel Clay**: terracotta, sage, peach, sky blue. **Blueprint**: navy, white grid, wireframe shades. A theme retints the arena, lights and UI accent, and recolours every live body. |
-| **Freeze** | Stops `world.step()` while rendering continues: orbit, pinch and two-finger pan around the paused moment. Sounds and the singularity drone cut out immediately. |
-| **Save / load** | Three `localStorage` slots. Debris is never saved; sliced halves keep their cut shape. A loaded scene comes back frozen with zero velocity, and bodies that were at rest come back asleep. |
+| **Materials** | The material chip opens a sheet with four cards: **Standard** (the classic shapes), **Wood** (light and grippy; marked flammable for the fire coming in the next pass), **Ice** (slippery and slightly see-through; melts when hot) and **Metal** (heavy and dead; glows when hot). The choice applies to every new body, Nitro included, and is remembered. Each material keeps its own tint, roughness and metalness in all four themes. |
+| **Heat** | Temperature runs from 0 (ambient) to 1. Heat flows between bodies in real contact and fades slowly back to ambient. Metal conducts five times faster than the other materials. Above 0.3 metal glows, from cherry red to yellow-orange. Above 0.4 ice gets a water sheen and melts: it shrinks by 15% five times, with a short hiss each time, and then dissolves. There is no heat source in the normal UI yet; fire and the Torch come in the next pass. |
+| **Freeze** | Stops `world.step()` while rendering continues: orbit, pinch and two-finger pan around the paused moment. Heat and melting pause too. Sounds and the singularity drone cut out immediately. |
+| **Save / load** | Three `localStorage` slots. Debris is never saved; sliced halves keep their cut shape. Each body's material is saved, but temperature, pins and melt progress are not: a loaded scene comes back cold. Saves from before materials load as Standard. A loaded scene comes back frozen with zero velocity, and bodies that were at rest come back asleep. |
 | **Snapshot** | Renders a clean full-frame image, encodes it as PNG, and opens a preview with **Download** (and **Share** where the browser supports sharing files). |
 | **Haptics** | `navigator.vibrate`: 10 ms spawn tick; 15 ms grab and slice taps; 30 ms fling; 25 ms slingshot launch; 40 ms puzzle victory; 20 ms collision rumble (at most once every 120 ms); `[40, 30, 80]` per explosion (at most once every 200 ms); the tremor pattern. It no-ops where unsupported and can be toggled in Tools. |
 | **Offline** | A Workbox service worker precaches everything (about 5 MB, mostly Rapier's inlined WASM). Updates prompt instead of auto-reloading, so a running simulation is never wiped. |
 | **Puzzle mode** | Three levels, each a fixed pedestal with blocks that start asleep and can't break until the first shot, a red target block marked by a bobbing chevron, and a heavy ball (4 kg) in a slingshot:<br>• **L1 Topple**: a 4-block tower; knock the red top block off.<br>• **L2 Shielded**: the target sits at the back, behind a low wall. Lob the ball over it.<br>• **L3 Chain**: a heavy stack guards the target. Hit the Nitro block beside it, or hit the stack hard.<br>Touch the ball and drag back: it moves on a fixed aim plane through the launch point, the rubber bands stretch, camera orbit is off, and a dashed arc previews the flight. A longer pull is both stronger and steeper (25° → 70°), and sideways aims the shot. Let go to fire, with a twang and a 25 ms buzz. You get one shot (**1/1 → 0/1**); further drags just orbit the camera.<br>**Victory** comes the moment the target drops below the pedestal top; **Defeat** once everything has settled. A compact card offers **Retry**, **Next** and **Levels**, and the camera can still orbit behind it. **Reset** rebuilds the level and reloads the shot. Spawning, slicing, singularities, Tremor, Freeze, Clear All and Save/Load are off; theme, Mute, Snapshot and camera orbit still work. |
-| **Persistence** | Gravity, sliders, touch tool, theme, Mute, and the Destructible and Haptics toggles are remembered in `localStorage`, alongside the save slots. Puzzle progress (cleared levels and the last level played) has its own key, `pp.puzzle.progress`, separate from the save slots. If storage is unavailable the app still works, with in-memory settings. |
+| **Persistence** | Gravity, sliders, touch tool, theme, material, Mute, and the Destructible and Haptics toggles are remembered in `localStorage`, alongside the save slots. Puzzle progress (cleared levels and the last level played) has its own key, `pp.puzzle.progress`, separate from the save slots. If storage is unavailable the app still works, with in-memory settings. |
 
 ## How the key safeguards work
 
@@ -141,6 +145,36 @@ All physics and rendering live in `src/engine/PhysicsEngine.ts`, outside React. 
 - **Framing.** On entry and on every level change, the camera fits the level's pedestal, walls, blocks and ball into the band between the HUD and the deck, so the target is clearly visible at 360×740 and 740×360.
 - **Snapshots while animating.** Chrome encodes `toBlob()` PNGs in main-thread idle time and only forces completion after about 5 s. The bobbing target marker keeps the frame loop rendering every frame, and on a slow renderer that left no idle time, so a snapshot could take 5 s or more. Rendering now pauses on the captured frame until the PNG is ready (at most 4 s), while physics keeps stepping. In the headless test, a Puzzle snapshot went from about 1.8 s to 0.4 s. This also helps sandbox scenes with pulsing Nitro blocks.
 
+## Pass 4A-1: Materials, heat, ice and metal
+
+- **Materials on top of shapes.** `src/engine/elements.ts` gives every body an element. The element scales the shape's own character rather than replacing it, so a wooden sphere still bounces more than a wooden cube:
+
+  | Material | Density | Friction | Bounce | Notes |
+  | --- | --- | --- | --- | --- |
+  | Standard | ×1 | ×1 | ×1 | the original behaviour, unchanged |
+  | Wood | ×0.55 | ×1 | ×0.85 | `flammable: true` (no effect until fire arrives) |
+  | Ice | ×0.92 | ×0.08 | ×0.8 | slightly translucent, melts |
+  | Metal | ×3 | ×0.85 | ×0.35 | glows when hot |
+
+- **Looks without recompiles.** Each shape mesh carries a per-instance attribute holding the element index, glow and wetness. Roughness, metalness, sheen, glow strength and ice opacity are read from small uniform arrays shared by every shape material. A theme switch rewrites those uniform values and the instance colours, and nothing is recompiled: `renderer.info.programs.length` stays the same. Each theme has its own tuned values, so the four materials stay distinct from each other and from the floor (ΔE ≥ 15 between tints in every theme).
+- **Ice is drawn separately.** Ice gets its own instanced mesh per shape. It is transparent with depth-write on and draws after the opaque shapes, so it doesn't flicker or sort wrongly against them.
+- **The heat model.** The maths lives in a pure function, `heatTick()` in `src/engine/heat.ts`, with no Three.js or Rapier imports, so it is unit tested directly. One heat tick runs every 6 physics steps on simulation time, with a fixed `dt` of 0.1 s:
+  - Conductivity is 0.6/s for Standard, Wood and Ice, and 3.0/s for Metal. A touching pair uses the harmonic mean, `2·kᵢ·kⱼ/(kᵢ+kⱼ)`.
+  - Each pair moves `k·(Tⱼ − Tᵢ)·dt`. Every delta is computed from start-of-tick temperatures and applied together, so pair order doesn't matter. T is clamped to [0, 1].
+  - Every body then cools by `e^(−0.05·dt)`, and T snaps to 0 below 0.01.
+  - Mass is ignored. The floor, the walls and every fixed collider are excluded, so they never add or remove heat.
+- **Real contacts only.** A pair conducts only when Rapier's narrow phase has at least one active solver contact between them, not when their bounding boxes merely overlap. Every body carries Rapier collision events, and the engine keeps a set of touching bodies per body from the start/stop events. That set was checked against the contact manifolds over thousands of steps with no mismatch, and it is far cheaper than walking manifolds every tick. A tick only builds pairs that include at least one hot body (T > 0.01), and returns at once when nothing is hot or pinned.
+- **Sleeping bodies.** Rapier keeps the contact manifolds of a sleeping island, so a sleeping stack keeps conducting. Heat reads and writes temperatures without waking anything.
+- **Melting.** While an ice body is above 0.4, its melt progress grows at `(T − 0.4) × 0.5` per second of simulation time, and never goes back down. Every 20% is one step: the body shrinks to 0.85 of its size around the same centre, and its collider and mesh are rebuilt together, with the mass scaled to match. At the fifth step it dissolves. Each step plays a short hiss through the audio pool and compressor, at most one every 0.25 s.
+- **What a melt step wakes.** Replacing a collider makes Rapier wake everything touching it. The engine works out which bodies rest on the ice (directly or through a stack, following contact normals that point upward) and wakes only the ice and those bodies. Any other sleeping neighbour that Rapier woke is put back to sleep after the next step, as long as it is still at rest.
+- **Debug heater (dev builds only).** The dev server exposes the engine as `window.__playground`:
+  - `setTemp(id, T)` sets a temperature once.
+  - `pinTemp(id, T)` holds a body at T on every heat tick until `pinTemp(id, null)` clears it. This is the hook fire and the Torch will use.
+  - `getTemp(id)` reads one back.
+
+  None of them wake the body. There is no heater in the normal UI.
+- **Integration.** Freeze pauses heat ticks and melting. Clear All removes every body and resets the heat clock and melt log. Saves keep each body's material but come back cold, with no pins and no melt progress. Entering Puzzle mode stashes the materials with the rest of the sandbox and pauses heat; exiting restores them cold. Puzzle levels are built exactly as before.
+
 Physics character per shape lives in `src/engine/constants.ts`:
 
 - **Cube:** heaviest and most damped, so it settles and stacks well.
@@ -149,6 +183,8 @@ Physics character per shape lives in `src/engine/constants.ts`:
 - **Nitro:** dense and dead, with little bounce.
 - **Debris shards:** damped so they settle (and despawn) quickly.
 - **Launcher ball:** dense (4 kg at 0.42 m radius), with little bounce, and rolls to a stop.
+
+A body's material then scales its shape's density, friction and bounce (see the table above).
 
 ## Performance
 
@@ -161,6 +197,9 @@ Physics cost was measured by stepping the real engine with rendering paused, on 
 | 150 bodies asleep | 0.06 / 0.2 / 0.4 ms |
 | Black hole crushing 149 bodies into its core | 1.9 / 2.7 / 3.5 ms |
 | 8-block Nitro chain through 100 breakables | 1.1 / 1.8 / 2.9 ms |
+| One heat tick: 150 bodies, all hot, about 170 touching pairs | 0.04–0.05 / 0.1 / 0.2 ms |
+
+A heat tick runs once every 6 physics steps, so it adds well under 0.01 ms per step on average. Walking Rapier's contact manifolds directly cost about 0.35 ms per tick, with garbage-collection spikes from the WASM wrappers; the event-driven contact sets replaced that.
 
 Other measures:
 
@@ -182,6 +221,8 @@ src/
     nitro.ts              canvas-drawn hazard texture + pulsing emissive core
     audio.ts              procedural Web Audio: voices, LRU polyphony, compressor, drones, stub mode
     themes.ts             the four colour themes and the spawn colour cycle
+    elements.ts           materials (Standard / Wood / Ice / Metal): physics scales and per-theme looks
+    heat.ts               pure heat model: conduction tick, cooling, metal glow curve, ice melt steps
     puzzle.ts             Puzzle mode constants, aim mapping, trajectory prediction, scenery /
                           slingshot / aim-arc / target-marker visuals
     levels.ts             the three puzzle levels as data
@@ -190,19 +231,36 @@ src/
     haptics.ts            navigator.vibrate wrapper: ticks, rate-limited rumble, throttled blasts
     palette.ts            golden-angle neon colour assignment
   puzzleProgress.ts       cleared levels and the last level played, in localStorage
-  components/             Hud, PuzzleHud, ControlDeck (with the Sandbox / Puzzle switch),
-                          SettingsDrawer (Forces / Environment / Tools), ResultCard, LevelSheet,
+  components/             Hud, PuzzleHud, ControlDeck (with the Sandbox / Puzzle switch and the
+                          material chip), MaterialSheet, SettingsDrawer (Forces / Environment /
+                          Tools), ResultCard, LevelSheet,
                           PhotoModal, TapButton, LoadingScreen, PwaPrompt
 scripts/
   touch-test.cjs          end-to-end Android touch test (Playwright)
+  heat.test.mjs           unit tests for the pure heat model (node --test)
   generate-icons.mjs      renders public/favicon.svg into the PWA PNG icons
 ```
 
 ## Testing
 
+`npm run test:unit` runs the unit tests for the pure heat model (`scripts/heat.test.mjs`, on Node's built-in test runner; Node 22.18 or later loads the TypeScript module directly). `npm test` runs the unit tests and then the touch test.
+
+The 11 unit tests cover:
+
+- the constants
+- harmonic-mean pairing
+- exact temperatures for a synthetic 4-body chain (metal, wood, wood, metal) over 7 ticks, and for a pinned source
+- independence from pair order and pair direction
+- cooling and snap-to-0
+- clamping
+- reuse of the output buffer
+- the glow curve
+- melt progress and step counting
+- a model-level check of the stack ratio
+
 `npm run test:touch` drives the dev server in an emulated Pixel 7 using real touch events over the Chrome DevTools Protocol. Start `npm run dev` first. It needs Playwright with Chromium available to Node (`npm i -D playwright && npx playwright install chromium` if you don't have it).
 
-The script checks 196 behaviours.
+The script checks 231 behaviours.
 
 **Phase 1**
 
@@ -279,6 +337,42 @@ These run in their own browser context, so stored progress survives a reload.
 - **Progression:** a fresh start shows L1 unlocked and L2/L3 locked, and tapping a locked card does nothing. Clearing a level unlocks the next and is stored under its own key, not in the save slots. After a reload, Puzzle mode resumes on the last level, with the cleared and unlocked states intact. The level sheet fits between the HUD and the deck at both sizes, with three cards on one row.
 - **Sandbox restore:** after a round of shots, Reset and level changes, Exit brings back the same sandbox shapes and the exact camera view.
 - **Fixed flake:** *resting bodies fall asleep* now drops its three shapes at fixed spots instead of random ones, and allows 20 s to fall asleep.
+
+**Pass 4A-1: Materials, heat, ice and metal**
+
+The heat checks drive the engine through the debug heater and `debugAdvance()`, and measure time in simulation seconds. The page's own frame loop keeps stepping between calls, so wall-clock time would be unreliable.
+
+- **Picker:** the chip opens a sheet with Standard, Wood, Ice and Metal, with Standard selected by default. Picking Wood closes the sheet, is remembered, and makes every spawn button produce wood; Nitro keeps its own look.
+- **Physics:** for every shape, the measured mass, friction and bounce match the material scales (wood ×0.55 mass; ice ×0.08 friction; metal ×3 mass, ×0.35 bounce). Only wood is flagged flammable.
+- **Ice rendering:** ice bodies sit in their own transparent instanced mesh per shape, with depth-write on and drawn after the opaque meshes. An ice block renders identically on two consecutive frames.
+- **Appearance:**
+  - For each theme × material, the tint, roughness, metalness and opacity read through the debug hook match a table of expected values.
+  - In every theme, the four tints differ from each other and from the floor and background by ΔE ≥ 15.
+  - A coarse render with a fixed camera samples each body's centre pixel after a fresh frame. The four samples must differ from each other and from the background.
+  - Switching theme with bodies present updates the uniforms with `renderer.info.programs.length` unchanged.
+  - Metal glow follows the smoothstep curve from T = 0.3 to 1, and other materials never glow.
+  - One screenshot per theme is saved as `46-materials-<theme>.png` for manual review; these are not asserted.
+- **Heat:**
+  - A 4-cube stack with its bottom pinned at 1 brings its top to 0.3 about 5.7× sooner in metal than in wood; the check requires 3.5–6.5×.
+  - Sleeping stacks heat up without waking.
+  - Sleeping islands keep their contact manifolds, and the touching sets match them exactly.
+  - A hot block on the floor cools exactly as if it were alone, so the floor neither adds nor removes heat.
+  - Bodies 2 cm apart (contact points but no active solver contact) and 4 cm apart (bounding-box overlap only) don't conduct.
+- **Melting:**
+  - A pinned ice block melts in exactly 5 steps, at 20% intervals of the expected progress, then dissolves. Each step scales it by 0.85 around its centre, and the collider and mesh always match.
+  - The first step wakes only the ice and the body resting on it. The neighbour beside it and a far body stay asleep, and every later step wakes the ice and never the far body.
+  - Melt steps hiss through the pool, rate-limited, and two blocks melting on the same tick make one hiss.
+- **Integration:**
+  - A settled cold pile of 16 mixed-material bodies falls asleep and stays asleep while heat ticks keep running.
+  - Freeze pauses heat and melting.
+  - Clear All resets everything.
+  - Save/load round-trips the material and resets T, pins and melt; older saves load as Standard.
+  - Puzzle mode stashes materials and pauses heat, and exiting restores them cold. The 3B-B scripted shots confirm the levels still play exactly as before.
+- **Benchmark:** one heat tick with 150 hot bodies must average under 0.5 ms. The result is printed as a `BENCH heat tick:` line, typically about 0.05 ms.
+- **Layout:** at 360×740 and 740×360, the switch, the material chip and the four spawn buttons share one row with nothing clipped and 44 px minimum targets. The picker sits between the HUD and the deck with four unclipped cards (screenshots `47-materials-sheet-<W>x<H>.png`), and picking Metal spawns metal.
+- **Fixed flakes:**
+  - *grab works with dock open* now tries up to three of the stillest visible bodies, each from a fresh snapshot. With friction 0 and bounce 1 still applied at that point, a sliding body could move out from under the finger.
+  - The cold-pile check waits up to 20 s for low-friction ice to stop rolling before it holds the pile for 2 s.
 
 Strokes that must be fast carry explicit event timestamps. Headless SwiftShader can stall a DevTools touch call for a whole slow frame, which would otherwise make a flick look like "move, pause, lift".
 

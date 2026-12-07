@@ -17,12 +17,14 @@ import {
   type SingularityType,
 } from './engine/constants'
 import { AudioManager } from './engine/audio'
+import { ELEMENTS, isElementId, type ElementId } from './engine/elements'
 import { haptics } from './engine/haptics'
 import { DEFAULT_THEME, THEMES, isThemeId, peekColorIndex, type ThemeId } from './engine/themes'
 import { usePersistentState } from './hooks/usePersistentState'
 import { Hud } from './components/Hud'
 import { PuzzleHud } from './components/PuzzleHud'
 import { LevelSheet } from './components/LevelSheet'
+import { MaterialSheet } from './components/MaterialSheet'
 import { ResultCard } from './components/ResultCard'
 import { PUZZLE_LEVELS } from './engine/levels'
 import { isUnlocked, levelState, loadProgress, markCleared, saveProgress, type PuzzleProgress } from './puzzleProgress'
@@ -97,6 +99,7 @@ export default function Playground({ rapier }: PlaygroundProps) {
   const [destructible, setDestructible] = usePersistentState('pp.destructible', true, isBool)
   const [theme, setTheme] = usePersistentState<ThemeId>('pp.theme', DEFAULT_THEME, isThemeId)
   const [muted, setMuted] = usePersistentState('pp.muted', false, isBool)
+  const [element, setElement] = usePersistentState<ElementId>('pp.element', 'standard', isElementId)
 
   // One audio manager for the app's lifetime; the AudioContext itself is created on first touch.
   const [audio] = useState(() => new AudioManager(muted))
@@ -115,6 +118,7 @@ export default function Playground({ rapier }: PlaygroundProps) {
   const [puzzle, setPuzzle] = useState<PuzzleUiState>(PUZZLE_OFF)
   const [progress, setProgress] = useState<PuzzleProgress>(loadProgress)
   const [levelsOpen, setLevelsOpen] = useState(false)
+  const [materialsOpen, setMaterialsOpen] = useState(false)
 
   // Latest settings, read once when the engine boots (later changes go through setters).
   const initial = useRef({ gravity, restitution, friction, mode, destructible, theme })
@@ -244,10 +248,29 @@ export default function Playground({ rapier }: PlaygroundProps) {
 
   const showToast = useCallback((text: string) => setToast({ key: Date.now(), text }), [])
 
-  const spawn = useCallback((kind: ShapeKind) => {
-    engineRef.current?.spawn(kind)
-    setColorTick((n) => n + 1) // refresh the next-colour preview on the spawn buttons
+  const spawn = useCallback(
+    (kind: ShapeKind) => {
+      engineRef.current?.spawn(kind, element)
+      setColorTick((n) => n + 1) // refresh the next-colour preview on the spawn buttons
+    },
+    [element],
+  )
+
+  const openMaterials = useCallback(() => {
+    setDrawer(null)
+    setMaterialsOpen((o) => !o)
+    haptics.tick()
   }, [])
+
+  const chooseElement = useCallback(
+    (id: ElementId) => {
+      setElement(id)
+      setMaterialsOpen(false)
+      haptics.tick()
+      showToast(`Material · ${ELEMENTS[id].label}`)
+    },
+    [setElement, showToast],
+  )
 
   const clearAll = useCallback(() => {
     engineRef.current?.clearAll()
@@ -344,6 +367,7 @@ export default function Playground({ rapier }: PlaygroundProps) {
     if (!engine) return
     haptics.tick()
     setLevelsOpen(false)
+    setMaterialsOpen(false)
     if (engine.isPuzzle) {
       engine.exitPuzzle()
       showToast('Sandbox restored')
@@ -404,7 +428,10 @@ export default function Playground({ rapier }: PlaygroundProps) {
     })
   }, [puzzle.active, puzzle.result, puzzle.level])
 
-  const toggleDrawer = useCallback((tab: DrawerTab) => setDrawer((cur) => (cur === tab ? null : tab)), [])
+  const toggleDrawer = useCallback((tab: DrawerTab) => {
+    setMaterialsOpen(false)
+    setDrawer((cur) => (cur === tab ? null : tab))
+  }, [])
 
   const nextColor = THEMES[theme].shapes[peekColorIndex()]
 
@@ -528,6 +555,10 @@ export default function Playground({ rapier }: PlaygroundProps) {
         onMode={changeMode}
         onSpawn={spawn}
         nextColor={nextColor}
+        element={element}
+        theme={theme}
+        materialsOpen={materialsOpen}
+        onMaterials={openMaterials}
         drawer={drawer}
         onDrawer={toggleDrawer}
         puzzle={puzzle.active}
@@ -554,6 +585,17 @@ export default function Playground({ rapier }: PlaygroundProps) {
           bottom={`calc(${TOOLBAR_OFFSET} + 8px)`}
           onSelect={selectLevel}
           onClose={() => setLevelsOpen(false)}
+        />
+      )}
+
+      {!puzzle.active && materialsOpen && (
+        <MaterialSheet
+          element={element}
+          theme={theme}
+          standardColor={nextColor}
+          bottom={`calc(${TOOLBAR_OFFSET} + 8px)`}
+          onSelect={chooseElement}
+          onClose={() => setMaterialsOpen(false)}
         />
       )}
 

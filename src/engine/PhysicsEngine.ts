@@ -36,6 +36,7 @@ import {
   TREMOR,
   THROW_MAX_SPEED,
   THROW_SAMPLE_WINDOW_MS,
+  materialDensity,
   materialFriction,
   materialRestitution,
   type InteractionMode,
@@ -44,6 +45,8 @@ import {
   type SingularityType,
 } from './constants'
 import { fractureLayout, sliceLayout } from './breakage'
+import { ELEMENTS, ELEMENT_IDS, ELEMENT_INDEX, ELEMENT_LOOKS, WOOD_GRAIN, isElementId, type ElementId } from './elements'
+import { CONDUCTIVITY, GLOW, HEAT, MELT, NO_PIN, clamp01, glowAmount, heatTick, meltGain, meltStepsFor, smoothstep } from './heat'
 import { Explosions, ImpactRings, LaserOverlay, SingularityFx } from './effects'
 import {
   CUBE_FORM,
@@ -66,6 +69,7 @@ import {
   createGlassMaterial,
   createOuterGroundMaterial,
   createShapeMaterial,
+  type ShapeUniforms,
 } from './materials'
 import { createNitroMaterial, type NitroMaterial } from './nitro'
 import { DEFAULT_THEME, THEMES, nextColorIndex, type Theme, type ThemeId } from './themes'
@@ -101,6 +105,8 @@ export interface AudioSink {
   collision(momentum: number, mass: number, material: MaterialClass): void
   shatter(size: number): void
   slice(): void
+  /** Ice melt step: a short hiss (rate-limited by the sink). */
+  melt(): void
   explosion(hop: number): void
   tremor(duration: number): void
   singularity(type: SingularityType | null): void
@@ -158,6 +164,8 @@ export interface SavedBody {
   /** Index into the active theme's shape palette (−1 = Nitro). */
   colorIndex: number
   material: MaterialClass
+  /** What the body is made of (missing in saves from before elements: Standard). */
+  element?: ElementId
   mass: number
   sleeping: boolean
 }
@@ -168,10 +176,47 @@ export interface SavedScene {
   bodies: SavedBody[]
 }
 
+/**
+ * One instanced mesh: the bodies of one form drawn with one material. Every form
+ * has an opaque bucket; the shape forms also have an ice bucket (transparent).
+ */
+interface Bucket {
+  key: string
+  form: FormType
+  ice: boolean
+  mesh: THREE.InstancedMesh
+  list: PhysObject[]
+  colorDirty: boolean
+  /** Per-instance element index, glow 0…1 and wet sheen 0…1 (null for Nitro's own material). */
+  mat: THREE.InstancedBufferAttribute | null
+  matDirty: boolean
+}
+
 interface PhysObject {
   id: number
   form: Form
   material: MaterialClass
+  element: ElementId
+  bucket: Bucket
+  /** Temperature, 0 (ambient) … 1. */
+  temp: number
+  /** Held temperature (a heat source), NaN when not pinned. */
+  pin: number
+  /** Ice melt progress 0 … 1 (never goes back down) and shrink steps taken. */
+  melt: number
+  meltSteps: number
+  /** Glow and wet sheen last written to the instance attribute. */
+  glow: number
+  wet: number
+  /** Index into the heat tick's arrays (set at the start of each tick). */
+  heatIdx: number
+  /**
+   * Bodies this one is touching: pairs whose contact manifold has at least one active
+   * (solver) contact point, kept from Rapier's collision start / stop events. Bounding-box
+   * overlaps never count. Sleeping islands keep their manifolds and send no events, so
+   * a resting pile keeps its contacts while asleep.
+   */
+  touching: Set<PhysObject>
   body: RAPIER.RigidBody | null
   collider: RAPIER.Collider | null
   mass: number
@@ -227,6 +272,12 @@ interface PhysObject {
 interface BodyInit {
   form: Form
   material: MaterialClass
+  /** Standard when omitted; Nitro is always Standard. */
+  element?: ElementId
+  /** Inherited heat state (fragments and halves keep their parent's). */
+  temp?: number
+  melt?: number
+  meltSteps?: number
   pos: THREE.Vector3
   quat: THREE.Quaternion
   linvel?: THREE.Vector3
@@ -393,6 +444,37 @@ function easeOutBack(t: number): number {
   return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2)
 }
 
+/** Ice's thin water sheen (visual only): it turns glossy as it warms toward melting. */
+function iceWetness(t: number): number {
+  return smoothstep(0.3, 0.6, t)
+}
+
+/** Body colliders report contact start / stop; only non-debris report contact forces. */
+function bodyEvents(R: RapierApi, isDebris: boolean): RAPIER.ActiveEvents {
+  return isDebris ? R.ActiveEvents.COLLISION_EVENTS : R.ActiveEvents.COLLISION_EVENTS | R.ActiveEvents.CONTACT_FORCE_EVENTS
+}
+
+/** Half-size of a collider along its local axes (border radius included). Diagnostics. */
+function colliderExtent(c: RAPIER.Collider): number[] {
+  const sh = c.shape as unknown as {
+    halfExtents?: { x: number; y: number; z: number }
+    borderRadius?: number
+    radius?: number
+    halfHeight?: number
+    vertices?: Float32Array
+  }
+  const br = sh.borderRadius ?? 0
+  if (sh.halfExtents) return [sh.halfExtents.x + br, sh.halfExtents.y + br, sh.halfExtents.z + br]
+  if (sh.halfHeight !== undefined && sh.radius !== undefined) return [sh.radius + br, sh.halfHeight + br, sh.radius + br]
+  if (sh.radius !== undefined) return [sh.radius, sh.radius, sh.radius]
+  if (sh.vertices) {
+    const e = [0, 0, 0]
+    for (let i = 0; i < sh.vertices.length; i++) e[i % 3] = Math.max(e[i % 3], Math.abs(sh.vertices[i]))
+    return e.map((v) => v + br)
+  }
+  return [0, 0, 0]
+}
+
 function spawnForm(kind: ShapeKind): Form {
   switch (kind) {
     case 'cube':
@@ -436,9 +518,12 @@ export class PhysicsEngine {
   private readonly raycaster = new THREE.Raycaster()
   private readonly arenaSurfaces = new Map<number, ArenaSurface>()
 
-  private readonly meshes: Record<FormType, THREE.InstancedMesh>
-  private readonly visuals = {} as Record<FormType, PhysObject[]>
-  private readonly colorDirty = {} as Record<FormType, boolean>
+  /** Every instanced mesh, opaque buckets first (draw order is stable). */
+  private readonly buckets: Bucket[] = []
+  private readonly opaqueBuckets = {} as Record<FormType, Bucket>
+  private readonly iceBuckets = {} as Record<FormType, Bucket>
+  /** Uniforms shared by the opaque and the ice body materials. */
+  private readonly shapeUniforms: ShapeUniforms
   /** Live bodies in spawn order (oldest first). */
   private alive: PhysObject[] = []
   private readonly byCollider = new Map<number, PhysObject>()
@@ -461,6 +546,7 @@ export class PhysicsEngine {
     edges: THREE.LineBasicMaterial
     stars: THREE.PointsMaterial
     shape: THREE.MeshStandardMaterial
+    ice: THREE.MeshStandardMaterial
   }
   private theme: Theme
   private readonly audio: AudioSink | null
@@ -516,6 +602,37 @@ export class PhysicsEngine {
   private readonly activePointers = new Set<number>()
 
   private fractureQueue: PhysObject[] = []
+  /** Physics steps since the last heat tick. */
+  private heatStepCounter = 0
+  private heatTicks = 0
+  /** Wall-clock cost of recent heat ticks (ms; melt rebuilds excluded). */
+  private readonly heatTimings = new Float64Array(STEP_TIMING_SAMPLES)
+  private heatTimingCursor = 0
+  private heatPairsLast = 0
+  /** Scratch for the heat tick (sized for the body cap, allocated once). */
+  private readonly heatBuf = {
+    objs: new Array<PhysObject | null>(MAX_BODIES).fill(null),
+    temps: new Float64Array(MAX_BODIES),
+    cond: new Float64Array(MAX_BODIES),
+    pins: new Float64Array(MAX_BODIES),
+    out: new Float64Array(MAX_BODIES),
+    hot: new Uint8Array(MAX_BODIES),
+    pairs: new Int32Array(MAX_BODIES * 48),
+  }
+  private heatPairCount = 0
+  /** Diagnostics: every ice shrink step (and dissolve) since the last Clear. */
+  private readonly meltLog: {
+    id: number
+    step: number
+    time: number
+    dims: number[]
+    collider: number[]
+    mass: number
+    woken: number[]
+    dissolved: boolean
+  }[] = []
+  /** Bodies Rapier wakes when a melting collider changes, but that don't rest on it: back to sleep. */
+  private resleepAfterStep: PhysObject[] = []
   /** Bodies created "asleep": put to sleep after the next step, once their contacts exist. */
   private sleepAfterStep: PhysObject[] = []
   private detonations: { obj: PhysObject; dueStep: number }[] = []
@@ -633,20 +750,40 @@ export class PhysicsEngine {
     this.buildArenaVisuals()
     this.buildStarfield()
 
-    // ---------- Instanced body meshes: one draw call per form, whatever the body count ----------
-    const shapeMaterial = createShapeMaterial()
+    // ---------- Instanced body meshes: one draw call per form and material, whatever the body count ----------
+    // The opaque and the ice material share one set of uniforms (a theme retunes them in
+    // place, so a switch never recompiles), and every element shares a program: the
+    // element, glow and wet sheen are per-instance attributes.
+    this.shapeUniforms = {
+      uGlow: { value: 0 },
+      uRim: { value: 0 },
+      uElemRough: { value: [0.5, 0.5, 0.5, 0.5] },
+      uElemMetal: { value: [0, 0, 0, 0] },
+      uElemSheen: { value: [0, 0, 0, 0] },
+      uGrain: { value: WOOD_GRAIN },
+      uGlowMax: { value: GLOW.max },
+    }
+    const shapeMaterial = createShapeMaterial(this.shapeUniforms)
+    const iceMaterial = createShapeMaterial(this.shapeUniforms, { transparent: true })
     this.themed.shape = shapeMaterial
+    this.themed.ice = iceMaterial
     this.nitroMaterial = createNitroMaterial()
-    this.materials.push(shapeMaterial, this.nitroMaterial.material)
+    this.materials.push(shapeMaterial, iceMaterial, this.nitroMaterial.material)
     this.textures.push(...this.nitroMaterial.textures)
     const geometries = createFormGeometries()
-    const meshes = {} as Record<FormType, THREE.InstancedMesh>
-    for (const type of FORM_TYPES) {
-      const geo = geometries[type]
+    const makeBucket = (type: FormType, ice: boolean): Bucket => {
+      // Instanced attributes live on the geometry, so each bucket gets its own copy.
+      const geo = ice ? geometries[type].clone() : geometries[type]
       this.geometries.push(geo)
+      let mat: THREE.InstancedBufferAttribute | null = null
+      if (type !== 'nitro') {
+        mat = new THREE.InstancedBufferAttribute(new Float32Array(MAX_BODIES * 3), 3)
+        mat.setUsage(THREE.DynamicDrawUsage)
+        geo.setAttribute('aMat', mat)
+      }
       const mesh = new THREE.InstancedMesh(
         geo,
-        type === 'nitro' ? this.nitroMaterial.material : shapeMaterial,
+        type === 'nitro' ? this.nitroMaterial.material : ice ? iceMaterial : shapeMaterial,
         MAX_BODIES,
       )
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
@@ -658,12 +795,27 @@ export class PhysicsEngine {
       mesh.visible = false
       // Instances roam the whole arena; skip per-mesh frustum culling.
       mesh.frustumCulled = false
+      // Ice is drawn after every opaque shape, in a fixed order (it writes depth, so
+      // its own instances never blend in an order that changes with the camera).
+      mesh.renderOrder = ice ? 1 : 0
       this.scene.add(mesh)
-      meshes[type] = mesh
-      this.visuals[type] = []
-      this.colorDirty[type] = true
+      const bucket: Bucket = {
+        key: ice ? `${type}:ice` : type,
+        form: type,
+        ice,
+        mesh,
+        list: [],
+        colorDirty: true,
+        mat,
+        matDirty: true,
+      }
+      this.buckets.push(bucket)
+      return bucket
     }
-    this.meshes = meshes
+    for (const type of FORM_TYPES) this.opaqueBuckets[type] = makeBucket(type, false)
+    for (const type of FORM_TYPES) {
+      this.iceBuckets[type] = type === 'nitro' ? this.opaqueBuckets.nitro : makeBucket(type, true)
+    }
 
     // ---------- Drag tether (floor marker + vertical guide) ----------
     this.tether = new THREE.Group()
@@ -781,7 +933,8 @@ export class PhysicsEngine {
   // Public API
   // =====================================================================
 
-  spawn(kind: ShapeKind): void {
+  /** Drop a new body. `element` is what it is made of (Nitro is always Standard). */
+  spawn(kind: ShapeKind, element: ElementId = 'standard'): void {
     if (this.disposed || this.puzzle) return // no spawning in Puzzle mode
     if (!this.ensureCapacity(1)) return
     const g = this.gravityY
@@ -805,6 +958,7 @@ export class PhysicsEngine {
     this.createBody({
       form: spawnForm(kind),
       material: kind,
+      element,
       pos,
       quat,
       angvel: new THREE.Vector3(rnd(), rnd(), rnd()),
@@ -822,6 +976,7 @@ export class PhysicsEngine {
     for (const obj of [...this.alive]) this.despawn(obj, 'shrink')
     this.fractureQueue = []
     this.detonations = []
+    this.resetHeat()
     this.markActive()
   }
 
@@ -866,8 +1021,8 @@ export class PhysicsEngine {
     this.friction = friction
     for (const obj of this.alive) {
       if (!obj.collider) continue
-      obj.collider.setRestitution(materialRestitution(obj.material, restitution))
-      obj.collider.setFriction(materialFriction(obj.material, friction))
+      obj.collider.setRestitution(materialRestitution(obj.material, restitution, obj.element))
+      obj.collider.setFriction(materialFriction(obj.material, friction, obj.element))
       // Resting bodies only notice a friction change (e.g. ice) once they're awake;
       // restitution takes effect on the next impact anyway.
       if (frictionChanged && obj !== this.drag?.obj) obj.body?.wakeUp()
@@ -1104,19 +1259,36 @@ export class PhysicsEngine {
     m.stars.opacity = t.starsOpacity
     m.stars.visible = t.starsOpacity > 0
     this.puzzleFx.applyTheme(t)
-    m.shape.roughness = t.shapeRoughness
-    m.shape.userData.uniforms.uGlow.value = t.shapeGlow
-    m.shape.userData.uniforms.uRim.value = t.shapeRim
+    // Element looks are uniform values (shared by the opaque and the ice material),
+    // so a theme switch retunes them without compiling a shader.
+    const u = this.shapeUniforms
+    u.uGlow.value = t.shapeGlow
+    u.uRim.value = t.shapeRim
+    const looks = ELEMENT_LOOKS[t.id]
+    for (const id of ELEMENT_IDS) {
+      const i = ELEMENT_INDEX[id]
+      u.uElemRough.value[i] = looks[id].roughness
+      u.uElemMetal.value[i] = looks[id].metalness
+      u.uElemSheen.value[i] = looks[id].sheen
+    }
+    m.shape.roughness = looks.standard.roughness
+    m.ice.opacity = looks.ice.opacity
     // Bodies keep palette indices; re-derive their colours and flag every bucket so
     // the next frame rewrites instanceColor via setColorAt + needsUpdate.
-    for (const type of FORM_TYPES) {
-      for (const obj of this.visuals[type]) obj.color = this.colorFor(obj.colorIndex, obj.shade)
-      this.colorDirty[type] = true
+    for (const b of this.buckets) {
+      for (const obj of b.list) obj.color = this.colorFor(obj.colorIndex, obj.shade, obj.element)
+      b.colorDirty = true
     }
     this.markActive()
   }
 
-  private colorFor(index: number, shade: number): THREE.Color {
+  /** Base colour of a body: Standard keeps the palette colour, other elements use their own tint. */
+  private colorFor(index: number, shade: number, element: ElementId = 'standard'): THREE.Color {
+    if (element !== 'standard' && index !== TARGET_INDEX) {
+      const c = new THREE.Color().setStyle(ELEMENT_LOOKS[this.theme.id][element].tint, THREE.SRGBColorSpace)
+      if (shade) c.offsetHSL(0, 0, shade)
+      return c
+    }
     if (index < 0) {
       // Puzzle pieces keep fixed colours in every theme; Nitro's texture carries its own.
       const fixed =
@@ -1269,6 +1441,8 @@ export class PhysicsEngine {
     for (const obj of [...this.alive]) this.despawn(obj, 'instant')
     this.fractureQueue = []
     this.detonations = []
+    // Heat pauses in Puzzle mode; the sandbox comes back cold (its elements are in the stash).
+    this.resetHeat()
     this.explosions.clear()
     // Puzzle physics: Earth gravity, fixed materials, breakable structures.
     this.setGravity(PUZZLE.gravity)
@@ -1681,6 +1855,7 @@ export class PhysicsEngine {
         rotation: [o.currQuat.x, o.currQuat.y, o.currQuat.z, o.currQuat.w],
         colorIndex: o.colorIndex,
         material: o.material,
+        element: o.element,
         mass: o.mass,
         sleeping: o.body.isSleeping(),
       })
@@ -1700,6 +1875,8 @@ export class PhysicsEngine {
     for (const obj of [...this.alive]) this.despawn(obj, 'instant')
     this.fractureQueue = []
     this.detonations = []
+    // Elements are saved; temperatures, pins and melt progress start over (cold).
+    this.resetHeat()
     let restored = 0
     for (const b of scene.bodies.slice(0, MAX_BODIES)) {
       if (!FORM_TYPES.includes(b.type) || !(b.material in MATERIAL_SPECS)) continue
@@ -1709,6 +1886,7 @@ export class PhysicsEngine {
       const obj = this.createBody({
         form: makeForm(b.type, b.dimensions[0], b.dimensions[1], b.dimensions[2]),
         material: b.material,
+        element: isElementId(b.element) ? b.element : 'standard',
         pos: new THREE.Vector3(x, y, z),
         quat: new THREE.Quaternion(qx, qy, qz, qw).normalize(),
         mass: b.mass > 0 ? b.mass : undefined,
@@ -1777,11 +1955,12 @@ export class PhysicsEngine {
   }
 
   /** Spawn at an exact spot with no spawn grace (for deterministic tests). */
-  debugSpawnAt(kind: ShapeKind, x: number, y: number, z: number, yaw = 0): number {
+  debugSpawnAt(kind: ShapeKind, x: number, y: number, z: number, yaw = 0, element: ElementId = 'standard'): number {
     if (!this.ensureCapacity(1)) return -1
     const obj = this.createBody({
       form: spawnForm(kind),
       material: kind,
+      element,
       pos: new THREE.Vector3(x, y, z),
       quat: new THREE.Quaternion().setFromAxisAngle(_up, yaw),
       colorIndex: kind === 'nitro' ? -1 : nextColorIndex(),
@@ -1843,6 +2022,151 @@ export class PhysicsEngine {
     return this.simTime
   }
 
+  /** The resolved look of every element in the active theme, read back from the live materials. */
+  debugElementLooks() {
+    const u = this.shapeUniforms
+    const looks = Object.fromEntries(
+      ELEMENT_IDS.map((id) => {
+        const i = ELEMENT_INDEX[id]
+        const material = id === 'ice' ? this.themed.ice : this.themed.shape
+        return [
+          id,
+          {
+            tint: '#' + this.colorFor(0, 0, id).getHexString(THREE.SRGBColorSpace),
+            roughness: u.uElemRough.value[i],
+            metalness: u.uElemMetal.value[i],
+            sheen: u.uElemSheen.value[i],
+            opacity: material.opacity,
+            transparent: material.transparent,
+            depthWrite: material.depthWrite,
+          },
+        ]
+      }),
+    )
+    return {
+      theme: this.theme.id,
+      looks,
+      floor: '#' + this.themed.floor.color.getHexString(THREE.SRGBColorSpace),
+      background: '#' + (this.scene.background as THREE.Color).getHexString(THREE.SRGBColorSpace),
+      glowMax: u.uGlowMax.value,
+      programs: this.renderer.info.programs?.length ?? -1,
+    }
+  }
+
+  /**
+   * What the GPU will draw for one body: its bucket, instance index, the scale in
+   * its instance matrix, the base geometry's half-size and its material attribute
+   * (element index, glow, wet). Instance buffers are synced first.
+   */
+  debugBodyRender(id: number) {
+    const o = this.alive.find((b) => b.id === id)
+    if (!o) return null
+    this.updateVisuals(1, 0, performance.now() / 1000)
+    const b = o.bucket
+    const index = b.list.indexOf(o)
+    if (index < 0) return null
+    b.mesh.getMatrixAt(index, _m1)
+    _m1.decompose(_v1, _q1, _scale)
+    const geo = b.mesh.geometry
+    if (!geo.boundingBox) geo.computeBoundingBox()
+    const half = geo.boundingBox!.getSize(new THREE.Vector3()).multiplyScalar(0.5)
+    const m = b.mat ? Array.from((b.mat.array as Float32Array).subarray(index * 3, index * 3 + 3)) : null
+    return {
+      bucket: b.key,
+      ice: b.ice,
+      transparent: (b.mesh.material as THREE.Material).transparent,
+      renderOrder: b.mesh.renderOrder,
+      index,
+      matrixScale: [_scale.x, _scale.y, _scale.z],
+      geometryHalf: [half.x, half.y, half.z],
+      visualExtent: [_scale.x * half.x, _scale.y * half.y, _scale.z * half.z],
+      colliderExtent: o.collider ? colliderExtent(o.collider) : null,
+      aMat: m,
+      emissive: m ? m[1] * this.shapeUniforms.uGlowMax.value : 0,
+    }
+  }
+
+  /** Render a fresh frame and read the canvas pixels (sRGB 0…255) at client points. */
+  debugReadPixels(points: [number, number][]): number[][] {
+    this.updateVisuals(1, 0, performance.now() / 1000)
+    this.renderer.shadowMap.needsUpdate = true
+    this.renderer.render(this.scene, this.camera)
+    const gl = this.renderer.getContext()
+    const rect = this.canvas.getBoundingClientRect()
+    const sx = this.canvas.width / rect.width
+    const sy = this.canvas.height / rect.height
+    const px = new Uint8Array(4)
+    return points.map(([cx, cy]) => {
+      const x = Math.round((cx - rect.left) * sx)
+      const y = Math.round(this.canvas.height - (cy - rect.top) * sy)
+      gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px)
+      return [px[0], px[1], px[2]]
+    })
+  }
+
+  /**
+   * A body's contact pairs as Rapier reports them: every candidate pair (bounding
+   * boxes overlapping) with its contact and solver-contact counts.
+   */
+  debugContacts(id: number) {
+    const o = this.alive.find((b) => b.id === id)
+    if (!o?.collider || !o.body) return null
+    const h1 = o.collider.handle
+    const np = this.world.narrowPhase
+    const pairs: { other: number | 'static'; manifolds: number; contacts: number; solver: number }[] = []
+    np.contactPairsWith(h1, (h2) => {
+      const other = this.byCollider.get(h2)
+      let manifolds = 0
+      let contacts = 0
+      let solver = 0
+      np.contactPair(h1, h2, this.world.bodies, (m) => {
+        manifolds++
+        contacts += m.numContacts()
+        solver += m.numSolverContacts()
+      })
+      pairs.push({ other: other ? other.id : 'static', manifolds, contacts, solver })
+    })
+    // `touching` is what the heat tick uses (from contact events); it should list exactly
+    // the bodies with solver contacts above.
+    return { id, sleeping: o.body.isSleeping(), pairs, touching: [...o.touching].map((b) => b.id).sort((a, b) => a - b) }
+  }
+
+  /**
+   * Time the heat tick on the current scene (no melting) and put every temperature
+   * back afterwards. Browsers coarsen performance.now() to ~0.1 ms, so ticks are
+   * timed in batches of 10: `avg` is the mean over every tick, `p95` / `max` are
+   * per-tick means of the slowest batches.
+   */
+  debugHeatBench(iterations = 300) {
+    const saved = this.alive.map((o) => [o.temp, o.glow, o.wet] as const)
+    const hot = saved.filter(([t]) => t > HEAT.hot).length
+    const batch = 10
+    const batches: number[] = []
+    let total = 0
+    for (let k = 0; k < iterations; k += batch) {
+      const t0 = performance.now()
+      for (let b = 0; b < batch; b++) this.runHeatTick(false)
+      const dt = performance.now() - t0
+      total += dt
+      batches.push(dt / batch)
+    }
+    const pairs = this.heatPairsLast
+    this.alive.forEach((o, i) => {
+      ;[o.temp, o.glow, o.wet] = saved[i]
+      o.bucket.matDirty = true
+    })
+    batches.sort((a, b) => a - b)
+    return {
+      bodies: this.alive.length,
+      hot,
+      pairs,
+      ticks: batches.length * batch,
+      avg: total / (batches.length * batch),
+      p95: batches[Math.floor(batches.length * 0.95)],
+      max: batches[batches.length - 1],
+    }
+  }
+
   /**
    * Where the target block appears on screen and how much of it the camera can
    * see: rays from the camera to its centre and 9 points on its surface, blocked
@@ -1861,8 +2185,7 @@ export class PhysicsEngine {
       return [rect.left + ((q.x + 1) / 2) * rect.width, rect.top + ((1 - q.y) / 2) * rect.height]
     }
     const blockers: THREE.Object3D[] = [...this.puzzleFx.sceneryMeshes]
-    for (const type of FORM_TYPES) {
-      const mesh = this.meshes[type]
+    for (const { mesh } of this.buckets) {
       if (!mesh.visible || mesh.count === 0) continue
       mesh.computeBoundingSphere()
       blockers.push(mesh)
@@ -1881,8 +2204,8 @@ export class PhysicsEngine {
       const hits = ray.intersectObjects(blockers, false)
       const blocked = hits.some((h) => {
         if (h.instanceId === undefined) return true
-        const type = FORM_TYPES.find((ft) => this.meshes[ft] === h.object)
-        return !type || this.visuals[type][h.instanceId] !== t
+        const bucket = this.buckets.find((b) => b.mesh === h.object)
+        return !bucket || bucket.list[h.instanceId] !== t
       })
       return { screen: toScreen(w), visible: !blocked }
     })
@@ -1922,6 +2245,22 @@ export class PhysicsEngine {
       },
       frozen: this.frozen,
       theme: this.theme.id,
+      programs: this.renderer.info.programs?.length ?? -1,
+      heat: {
+        ticks: this.heatTicks,
+        counter: this.heatStepCounter,
+        pairs: this.heatPairsLast,
+        timing: (() => {
+          const t = Array.from(this.heatTimings).filter((x) => x > 0).sort((a, b) => a - b)
+          return {
+            count: t.length,
+            avg: t.reduce((a, b) => a + b, 0) / (t.length || 1),
+            p95: t[Math.floor(t.length * 0.95)] ?? 0,
+            max: t[t.length - 1] ?? 0,
+          }
+        })(),
+        meltLog: this.meltLog.map((e) => ({ ...e })),
+      },
       restitution: this.restitution,
       friction: this.friction,
       puzzle: this.puzzle
@@ -1973,7 +2312,7 @@ export class PhysicsEngine {
       tremorWoken: this.tremorWoken,
       lastTremor: this.lastTremor ? { ...this.lastTremor } : null,
       instanceColorVersions: Object.fromEntries(
-        FORM_TYPES.map((t) => [t, this.meshes[t].instanceColor?.version ?? 0]),
+        this.buckets.map((b) => [b.key, b.mesh.instanceColor?.version ?? 0]),
       ),
       detonations: [...this.detonationLog],
       impacts: [...this.impactLog],
@@ -1990,6 +2329,15 @@ export class PhysicsEngine {
           id: o.id,
           form: o.form.type,
           material: o.material,
+          element: o.element,
+          flammable: ELEMENTS[o.element].flammable,
+          temp: o.temp,
+          pin: Number.isFinite(o.pin) ? o.pin : null,
+          melt: o.melt,
+          meltSteps: o.meltSteps,
+          glow: o.glow,
+          wet: o.wet,
+          bucket: o.bucket.key,
           mass: o.mass,
           pos: o.currPos.toArray(),
           screen: toScreen(o.currPos),
@@ -2037,7 +2385,7 @@ export class PhysicsEngine {
     for (const g of this.geometries) g.dispose()
     for (const m of this.materials) m.dispose()
     for (const t of this.textures) t.dispose()
-    for (const type of FORM_TYPES) this.meshes[type].dispose()
+    for (const b of this.buckets) b.mesh.dispose()
     this.impactRings.dispose()
     this.explosions.dispose()
     this.singularityFx.dispose()
@@ -2179,6 +2527,8 @@ export class PhysicsEngine {
   private createBody(init: BodyInit): PhysObject {
     const R = this.R
     const spec = MATERIAL_SPECS[init.material]
+    const element: ElementId = init.form.type === 'nitro' ? 'standard' : (init.element ?? 'standard')
+    const density = materialDensity(init.material, element)
     const isDebris = !!init.isDebris
     const { pos, quat } = init
 
@@ -2196,30 +2546,43 @@ export class PhysicsEngine {
 
     const colliderDesc = createColliderDesc(R, init.form)
     if (init.mass !== undefined) colliderDesc.setMass(init.mass)
-    else colliderDesc.setDensity(spec.density)
+    else colliderDesc.setDensity(density)
     colliderDesc
-      .setRestitution(materialRestitution(init.material, this.restitution))
-      .setFriction(materialFriction(init.material, this.friction))
+      .setRestitution(materialRestitution(init.material, this.restitution, element))
+      .setFriction(materialFriction(init.material, this.friction, element))
       // Combine rules: with the arena at restitution 0 / friction 1, the sliders map 1:1.
       .setRestitutionCombineRule(R.CoefficientCombineRule.Max)
       .setFrictionCombineRule(R.CoefficientCombineRule.Min)
       // Anti-cascade: debris never report contact forces, so they can neither
-      // flood the event queue nor be fractured again.
-      .setActiveEvents(isDebris ? R.ActiveEvents.NONE : R.ActiveEvents.CONTACT_FORCE_EVENTS)
+      // flood the event queue nor be fractured again. Every body reports contact
+      // start / stop (heat conduction follows who touches whom).
+      .setActiveEvents(bodyEvents(R, isDebris))
     const collider = this.world.createCollider(colliderDesc, body)
     const reported = body.mass()
-    const mass = reported > 0 ? reported : (init.mass ?? spec.density * formVolume(init.form))
+    const mass = reported > 0 ? reported : (init.mass ?? density * formVolume(init.form))
     if (!isDebris) collider.setContactForceEventThreshold(mass * IMPACT_ACCEL_THRESHOLD)
 
     const grace = init.grace
+    const bucket = element === 'ice' ? this.iceBuckets[init.form.type] : this.opaqueBuckets[init.form.type]
+    const temp = clamp01(init.temp ?? 0)
     const obj: PhysObject = {
       id: this.nextId++,
       form: init.form,
       material: init.material,
+      element,
+      bucket,
+      temp,
+      pin: NO_PIN,
+      melt: init.melt ?? 0,
+      meltSteps: init.meltSteps ?? 0,
+      glow: element === 'metal' ? glowAmount(temp) : 0,
+      wet: element === 'ice' ? iceWetness(temp) : 0,
+      heatIdx: -1,
+      touching: new Set(),
       body,
       collider,
       mass,
-      color: this.colorFor(init.colorIndex, init.shade ?? 0),
+      color: this.colorFor(init.colorIndex, init.shade ?? 0, element),
       colorIndex: init.colorIndex,
       shade: init.shade ?? 0,
       chainHop: 0,
@@ -2253,8 +2616,8 @@ export class PhysicsEngine {
       unbreakable: !!init.unbreakable,
     }
     this.alive.push(obj)
-    this.visuals[init.form.type].push(obj)
-    this.colorDirty[init.form.type] = true
+    bucket.list.push(obj)
+    bucket.colorDirty = true
     this.byCollider.set(collider.handle, obj)
     this.markActive()
     if (init.sleeping) this.sleepAfterStep.push(obj)
@@ -2269,6 +2632,7 @@ export class PhysicsEngine {
    */
   private despawn(obj: PhysObject, mode: 'shrink' | 'fade' | 'instant'): void {
     if (obj === this.drag?.obj) this.endDrag(false)
+    this.untouch(obj)
     if (obj.collider) this.byCollider.delete(obj.collider.handle)
     if (obj.body) this.world.removeRigidBody(obj.body)
     obj.body = null
@@ -2283,7 +2647,7 @@ export class PhysicsEngine {
     obj.prevQuat.copy(obj.currQuat)
     const i = this.alive.indexOf(obj)
     if (i >= 0) this.alive.splice(i, 1)
-    this.colorDirty[obj.form.type] = true
+    obj.bucket.colorDirty = true
     this.markActive()
     this.statsDirty = true
   }
@@ -2396,6 +2760,10 @@ export class PhysicsEngine {
       const frag = this.createBody({
         form: child.form,
         material: 'shard',
+        element: obj.element,
+        temp: obj.temp,
+        melt: obj.melt,
+        meltSteps: obj.meltSteps,
         pos,
         quat,
         linvel,
@@ -2439,6 +2807,10 @@ export class PhysicsEngine {
       const half = this.createBody({
         form: child.form,
         material: obj.material,
+        element: obj.element,
+        temp: obj.temp,
+        melt: obj.melt,
+        meltSteps: obj.meltSteps,
         pos,
         quat,
         // Inherit the parent's motion: v + ω × r, same spin.
@@ -2539,6 +2911,266 @@ export class PhysicsEngine {
   }
 
   // =====================================================================
+  // Heat (the maths is in heat.ts; this is the plumbing)
+  // =====================================================================
+
+  /**
+   * One heat tick: conduction between touching bodies, cooling, metal glow and
+   * ice wetness, then ice melt steps. Sleeping bodies are read and written
+   * without waking them (temperatures live on our side, not in the solver).
+   */
+  private runHeatTick(allowMelt = true): void {
+    const t0 = performance.now()
+    const B = this.heatBuf
+    let n = 0
+    let active = false
+    for (const o of this.alive) {
+      if (!o.body || !o.collider) {
+        o.heatIdx = -1
+        continue
+      }
+      o.heatIdx = n
+      B.objs[n] = o
+      B.temps[n] = o.temp
+      B.cond[n] = CONDUCTIVITY[o.element]
+      B.pins[n] = o.pin
+      const pinned = Number.isFinite(o.pin)
+      B.hot[n] = (pinned ? clamp01(o.pin) : o.temp) > HEAT.hot ? 1 : 0
+      if (o.temp > 0 || pinned) active = true
+      n++
+    }
+    this.heatTicks++
+    this.heatPairCount = 0
+    if (!active) {
+      // Everything is at ambient: nothing to conduct, cool or melt.
+      for (let i = 0; i < n; i++) B.objs[i] = null
+      this.recordHeatTiming(t0)
+      return
+    }
+
+    // Touching pairs with at least one hot body (see PhysObject.touching): only pairs
+    // with an active contact point conduct, never bounding-box overlaps. Sleeping
+    // islands keep their contacts, so a resting pile conducts without being woken.
+    // The floor and static colliders are not bodies, so they never take part.
+    const pairs = B.pairs
+    for (let i = 0; i < n; i++) {
+      if (!B.hot[i]) continue
+      for (const other of B.objs[i]!.touching) {
+        const j = other.heatIdx
+        if (j < 0 || B.objs[j] !== other) continue
+        // Two hot bodies: take the pair once, from the lower index.
+        if (B.hot[j] && j < i) continue
+        const k = this.heatPairCount
+        if (k * 2 + 1 >= pairs.length) break
+        pairs[k * 2] = i
+        pairs[k * 2 + 1] = j
+        this.heatPairCount = k + 1
+      }
+    }
+    this.heatPairsLast = this.heatPairCount
+    const out = heatTick(
+      B.temps.subarray(0, n),
+      B.cond.subarray(0, n),
+      B.pairs.subarray(0, this.heatPairCount * 2),
+      B.pins.subarray(0, n),
+      HEAT.dt,
+      B.out.subarray(0, n),
+    )
+
+    let melting: PhysObject[] | null = null
+    let changed = false
+    for (let i = 0; i < n; i++) {
+      const o = B.objs[i]!
+      B.objs[i] = null
+      o.temp = out[i]
+      if (this.refreshHeatLook(o)) changed = true
+      if (allowMelt && o.element === 'ice' && o.temp > MELT.threshold) {
+        // Melt progress only ever builds up.
+        o.melt = Math.min(1, o.melt + meltGain(o.temp, HEAT.dt))
+        if (meltStepsFor(o.melt) > o.meltSteps) (melting ??= []).push(o)
+      }
+    }
+    this.recordHeatTiming(t0)
+    if (changed) this.needsRender = true
+    if (melting) {
+      for (const o of melting) {
+        while (o.body && o.meltSteps < meltStepsFor(o.melt)) this.meltStep(o)
+      }
+    }
+  }
+
+  private recordHeatTiming(t0: number): void {
+    this.heatTimings[this.heatTimingCursor] = performance.now() - t0
+    this.heatTimingCursor = (this.heatTimingCursor + 1) % STEP_TIMING_SAMPLES
+  }
+
+  private readonly onCollisionEvent = (h1: number, h2: number, started: boolean): void => {
+    const a = this.byCollider.get(h1)
+    const b = this.byCollider.get(h2)
+    if (!a || !b || a === b) return
+    if (started) {
+      a.touching.add(b)
+      b.touching.add(a)
+    } else {
+      a.touching.delete(b)
+      b.touching.delete(a)
+    }
+  }
+
+  /** Update a body's glow / wet sheen from its temperature. True if the instance attribute changed. */
+  private refreshHeatLook(o: PhysObject): boolean {
+    const glow = o.element === 'metal' ? glowAmount(o.temp) : 0
+    const wet = o.element === 'ice' ? iceWetness(o.temp) : 0
+    // Skip invisible changes, but always land exactly on 0 (the glow switches off).
+    const dg = Math.abs(glow - o.glow) > 1e-3 || (glow === 0) !== (o.glow === 0)
+    const dw = Math.abs(wet - o.wet) > 1e-3 || (wet === 0) !== (o.wet === 0)
+    if (!dg && !dw) return false
+    o.glow = glow
+    o.wet = wet
+    o.bucket.matDirty = true
+    return true
+  }
+
+  /**
+   * One ice shrink step: ×0.85 about the body's centre, collider and mesh rebuilt
+   * together. Wakes only the ice and whatever rests on it; the fifth step dissolves it.
+   */
+  private meltStep(obj: PhysObject): void {
+    const body = obj.body
+    const collider = obj.collider
+    if (!body || !collider) return
+    const R = this.R
+    obj.meltSteps++
+    const dissolve = obj.meltSteps >= MELT.steps
+
+    // Before the collider changes: what rests on the ice (it must wake and settle
+    // down onto the smaller block), and what else is asleep. Rapier wakes every body
+    // touching a collider that is replaced or removed; the ones that don't rest on
+    // the ice are put back to sleep right after the next step.
+    const resting = this.restingOn(obj)
+    for (const o of this.alive) {
+      if (o !== obj && !resting.has(o) && o.body?.isSleeping()) this.resleepAfterStep.push(o)
+    }
+
+    const k = MELT.shrink
+    const d = obj.form.d
+    const form = makeForm(obj.form.type, d.x * k, d.y * k, d.z * k)
+    const mass = obj.mass * k * k * k
+    this.byCollider.delete(collider.handle)
+    this.world.removeCollider(collider, false)
+    const desc = createColliderDesc(R, form)
+      .setMass(mass)
+      .setRestitution(materialRestitution(obj.material, this.restitution, obj.element))
+      .setFriction(materialFriction(obj.material, this.friction, obj.element))
+      .setRestitutionCombineRule(R.CoefficientCombineRule.Max)
+      .setFrictionCombineRule(R.CoefficientCombineRule.Min)
+      .setActiveEvents(bodyEvents(R, obj.isDebris))
+    // The old collider's contacts go with it; the new one reports its own next step.
+    this.untouch(obj)
+    const next = this.world.createCollider(desc, body)
+    if (!obj.isDebris) next.setContactForceEventThreshold(mass * IMPACT_ACCEL_THRESHOLD)
+    obj.collider = next
+    this.byCollider.set(next.handle, obj)
+    obj.form = form
+    formVisualScale(form, obj.scale)
+    obj.radius = formBoundingRadius(form)
+    obj.mass = mass
+    body.wakeUp()
+    for (const o of resting) o.body?.wakeUp()
+
+    this.meltLog.push({
+      id: obj.id,
+      step: obj.meltSteps,
+      time: this.simTime,
+      dims: [form.d.x, form.d.y, form.d.z],
+      collider: colliderExtent(next),
+      mass,
+      woken: [obj.id, ...[...resting].map((o) => o.id)],
+      dissolved: dissolve,
+    })
+    if (this.meltLog.length > 64) this.meltLog.shift()
+    this.audio?.melt()
+    obj.settled = false
+    this.shadowDirty = true
+    if (dissolve) this.despawn(obj, 'shrink')
+    this.markActive()
+  }
+
+  /** Bodies resting on `base`, directly or stacked on top of one that does (by contact normals). */
+  private restingOn(base: PhysObject): Set<PhysObject> {
+    const out = new Set<PhysObject>()
+    if (Math.abs(this.gravityY) < 0.01) return out // nothing rests on anything in zero-G
+    const up = this.gravityY < 0 ? 1 : -1
+    const np = this.world.narrowPhase
+    const queue = [base]
+    while (queue.length) {
+      const cur = queue.shift()!
+      const h1 = cur.collider?.handle
+      if (h1 === undefined) continue
+      np.contactPairsWith(h1, (h2) => {
+        const other = this.byCollider.get(h2)
+        if (!other || other === base || out.has(other) || !other.body) return
+        let rests = false
+        np.contactPair(h1, h2, this.world.bodies, (m, flipped) => {
+          if (m.numSolverContacts() === 0) return
+          // The manifold normal points from its first collider to its second; make it
+          // point from `cur` to `other`: the other body rests on it when that is "up".
+          const ny = m.normal().y * (flipped ? -1 : 1)
+          if (ny * up > 0.5) rests = true
+        })
+        if (rests) {
+          out.add(other)
+          queue.push(other)
+        }
+      })
+    }
+    return out
+  }
+
+  /** Drop a body from every contact set (its collider is going away). */
+  private untouch(obj: PhysObject): void {
+    for (const other of obj.touching) other.touching.delete(obj)
+    obj.touching.clear()
+  }
+
+  /** Clear All / load: no heat state outlives the bodies. */
+  private resetHeat(): void {
+    this.heatStepCounter = 0
+    this.resleepAfterStep = []
+    this.meltLog.length = 0
+  }
+
+  /** Set a body's temperature once (0…1). Sleeping bodies stay asleep. Dev / test heater. */
+  setTemp(id: number, t: number): boolean {
+    const o = this.alive.find((b) => b.id === id)
+    if (!o || !Number.isFinite(t)) return false
+    o.temp = clamp01(t)
+    if (this.refreshHeatLook(o)) this.markActive()
+    return true
+  }
+
+  /**
+   * Hold a body at a temperature every heat tick until cleared with null. This is
+   * the hook heat sources (fire) use; it doesn't wake the body.
+   */
+  pinTemp(id: number, t: number | null): boolean {
+    const o = this.alive.find((b) => b.id === id)
+    if (!o) return false
+    if (t === null || !Number.isFinite(t)) {
+      o.pin = NO_PIN
+      return true
+    }
+    o.pin = clamp01(t)
+    o.temp = o.pin
+    if (this.refreshHeatLook(o)) this.markActive()
+    return true
+  }
+
+  getTemp(id: number): number | null {
+    return this.alive.find((b) => b.id === id)?.temp ?? null
+  }
+
+  // =====================================================================
   // Nitro
   // =====================================================================
 
@@ -2550,7 +3182,7 @@ export class PhysicsEngine {
     const due = Math.max(this.stepCount + delaySteps, this.lastScheduledDetonation + CHAIN_DELAY_STEPS)
     this.lastScheduledDetonation = due
     this.detonations.push({ obj, dueStep: due })
-    this.colorDirty.nitro = true
+    obj.bucket.colorDirty = true
   }
 
   private explode(obj: PhysObject): void {
@@ -2785,7 +3417,7 @@ export class PhysicsEngine {
       this.singularityFx.update(dt, time)
       fx = true
     }
-    if (this.visuals.nitro.length > 0) {
+    if (this.opaqueBuckets.nitro.list.length > 0) {
       this.nitroMaterial.update(time, this.detonations.length > 0)
       fx = true
     }
@@ -2859,6 +3491,22 @@ export class PhysicsEngine {
       for (const obj of this.sleepAfterStep) obj.body?.sleep()
       this.sleepAfterStep = []
     }
+    if (this.resleepAfterStep.length) {
+      // A melt step replaced a collider and Rapier woke everything touching it; only
+      // the ice and what rests on it stay awake. A body that something else set
+      // moving in the meantime (a blast, a drag) is left alone.
+      for (const obj of this.resleepAfterStep) {
+        const body = obj.body
+        if (!body || body.isSleeping() || obj === this.drag?.obj) continue
+        const v = body.linvel()
+        if (v.x * v.x + v.y * v.y + v.z * v.z < 0.05 * 0.05) body.sleep()
+      }
+      this.resleepAfterStep = []
+    }
+
+    // 4b. Who touches whom: contact start / stop between bodies (the arena and
+    // static scenery are ignored). Feeds heat conduction.
+    this.eventQueue.drainCollisionEvents(this.onCollisionEvent)
 
     // 5. Impacts → rumble, rings, fracture / detonation triggers.
     this.eventQueue.drainContactForceEvents((event) => {
@@ -2877,7 +3525,7 @@ export class PhysicsEngine {
           haptics.rumble()
           this.spawnImpactRing(obj, surface, force / obj.mass)
         }
-        const eArena = materialRestitution(obj.material, this.restitution)
+        const eArena = materialRestitution(obj.material, this.restitution, obj.element)
         this.audio?.collision(impulse / (1 + eArena), obj.mass, obj.material)
         this.noteImpact(obj, impulse, eArena)
         return
@@ -2888,8 +3536,8 @@ export class PhysicsEngine {
       const dragged = this.drag?.obj
       if (a === dragged || b === dragged) return // squeezing with a held body isn't an impact
       const e = Math.max(
-        materialRestitution(a.material, this.restitution),
-        materialRestitution(b.material, this.restitution),
+        materialRestitution(a.material, this.restitution, a.element),
+        materialRestitution(b.material, this.restitution, b.element),
       )
       this.audio?.collision(impulse / (1 + e), Math.min(a.mass, b.mass), a.mass < b.mass ? a.material : b.material)
       this.noteImpact(a, impulse, e)
@@ -3020,7 +3668,14 @@ export class PhysicsEngine {
       }
     }
 
-    // 9. Puzzle: decide the shot (once).
+    // 9. Heat: one tick every HEAT.tickSteps physics steps (simulation time, fixed dt).
+    // Paused while frozen and in Puzzle mode.
+    if (!this.frozen && !this.puzzle && ++this.heatStepCounter >= HEAT.tickSteps) {
+      this.heatStepCounter = 0
+      this.runHeatTick()
+    }
+
+    // 10. Puzzle: decide the shot (once).
     if (this.puzzle) this.evaluatePuzzle()
 
     this.hasMotion = anyAwake
@@ -3032,9 +3687,8 @@ export class PhysicsEngine {
 
   private updateVisuals(alpha: number, dt: number, time: number): void {
     let animating = false
-    for (const type of FORM_TYPES) {
-      const list = this.visuals[type]
-      const mesh = this.meshes[type]
+    for (const bucket of this.buckets) {
+      const { list, mesh, mat } = bucket
       if (list.length === 0 && mesh.count === 0) continue
 
       // Advance animations and compact finished despawns out of the bucket.
@@ -3061,11 +3715,13 @@ export class PhysicsEngine {
       }
       if (write !== list.length) {
         list.length = write
-        this.colorDirty[type] = true // instance indices shifted
+        bucket.colorDirty = true // instance indices shifted
         this.shadowDirty = true
       }
 
-      const writeColors = this.colorDirty[type] || liveColors
+      const writeColors = bucket.colorDirty || liveColors
+      const writeMats = mat !== null && (writeColors || bucket.matDirty)
+      const matArray = mat ? (mat.array as Float32Array) : null
       for (let i = 0; i < list.length; i++) {
         const obj = list[i]
         let s =
@@ -3090,13 +3746,22 @@ export class PhysicsEngine {
           if (obj.fadeOut && obj.dieT !== null) _tmpColor.lerp(_void, obj.dieT)
           mesh.setColorAt(i, _tmpColor)
         }
+        if (writeMats && matArray) {
+          matArray[i * 3] = ELEMENT_INDEX[obj.element]
+          matArray[i * 3 + 1] = obj.glow
+          matArray[i * 3 + 2] = obj.wet
+        }
       }
       mesh.count = list.length
       mesh.visible = list.length > 0
       mesh.instanceMatrix.needsUpdate = true
       if (writeColors && mesh.instanceColor) {
         mesh.instanceColor.needsUpdate = true
-        this.colorDirty[type] = false
+        bucket.colorDirty = false
+      }
+      if (writeMats && mat) {
+        mat.needsUpdate = true
+        bucket.matDirty = false
       }
     }
 
@@ -3218,7 +3883,7 @@ export class PhysicsEngine {
     obj.prevPos.copy(bodyPos)
     obj.highlighted = true
     obj.settled = false
-    this.colorDirty[obj.form.type] = true
+    obj.bucket.colorDirty = true
 
     this.drag = {
       obj,
@@ -3289,7 +3954,7 @@ export class PhysicsEngine {
     this.drag = null
     const obj = drag.obj
     obj.highlighted = false
-    this.colorDirty[obj.form.type] = true
+    obj.bucket.colorDirty = true
 
     try {
       if (this.canvas.hasPointerCapture(drag.pointerId)) this.canvas.releasePointerCapture(drag.pointerId)

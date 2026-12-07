@@ -15,6 +15,9 @@ import {
 } from 'lucide-react'
 import { useEffect, useRef } from 'react'
 import type { InteractionMode, ShapeKind } from '../engine/constants'
+import { ELEMENTS, ELEMENT_LOOKS, type ElementId } from '../engine/elements'
+import type { ThemeId } from '../engine/themes'
+import { ELEMENT_SHORT, elementSwatch } from './MaterialSheet'
 import { TapButton } from './TapButton'
 
 export type DrawerTab = 'forces' | 'environment' | 'tools'
@@ -24,6 +27,11 @@ interface Props {
   onMode: (mode: InteractionMode) => void
   onSpawn: (kind: ShapeKind) => void
   nextColor: string
+  /** Material the spawn buttons make, and the picker sheet. */
+  element: ElementId
+  theme: ThemeId
+  materialsOpen: boolean
+  onMaterials: () => void
   drawer: DrawerTab | null
   onDrawer: (tab: DrawerTab) => void
   puzzle: boolean
@@ -107,6 +115,10 @@ export function ControlDeck({
   onMode,
   onSpawn,
   nextColor,
+  element,
+  theme,
+  materialsOpen,
+  onMaterials,
   drawer,
   onDrawer,
   puzzle,
@@ -211,12 +223,28 @@ export function ControlDeck({
           {DRAWERS.map((d) => drawerButton(d))}
         </div>
 
-        {/* Row 2: game-mode switch + quick spawner */}
-        <div className="flex gap-1.5 [@media(max-height:500px)]:flex-1">
+        {/* Row 2: game-mode switch + material + quick spawner */}
+        <div className="flex gap-1 [@media(max-height:500px)]:flex-1">
           <GameSwitch puzzle={false} onToggle={onTogglePuzzle} />
+          <TapButton
+            onTap={onMaterials}
+            aria-label={`Material: ${ELEMENTS[element].label}`}
+            aria-haspopup="dialog"
+            aria-expanded={materialsOpen}
+            data-testid="material-chip"
+            data-element={element}
+            className={`flex h-[60px] w-11 shrink-0 flex-col items-center justify-center gap-1 rounded-2xl border transition-colors active:scale-95 [@media(max-height:500px)]:h-12 ${
+              materialsOpen ? 'border-neon/50 bg-neon/15' : 'border-white/5 bg-panel-2/80'
+            }`}
+          >
+            <span aria-hidden className="size-[22px] rounded-md [@media(max-height:500px)]:size-[18px]" style={elementSwatch(element, theme, nextColor)} />
+            <span className="max-w-full truncate text-[9px] font-bold tracking-[0.04em] text-ink uppercase">
+              {ELEMENT_SHORT[element]}
+            </span>
+          </TapButton>
           {SHAPES.map(({ kind, label, Icon }) => {
             const nitro = kind === 'nitro'
-            const tint = nitro ? '#ff4a3a' : nextColor
+            const tint = nitro ? '#ff4a3a' : element === 'standard' ? nextColor : ELEMENT_LOOKS[theme][element].tint
             return (
               <button
                 key={kind}
@@ -245,7 +273,7 @@ export function ControlDeck({
                   strokeWidth={1.8}
                   style={{ color: tint, filter: `drop-shadow(0 0 6px ${tint})` }}
                 />
-                <span className="max-w-full truncate px-0.5 text-[10px] font-bold tracking-[0.04em] text-ink uppercase">
+                <span className="max-w-full truncate text-[10px] font-bold tracking-[0.03em] text-ink uppercase">
                   {label}
                 </span>
               </button>

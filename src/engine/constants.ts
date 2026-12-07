@@ -1,3 +1,5 @@
+import { ELEMENTS, type ElementId } from './elements'
+
 /** Shapes the player can spawn from the toolbar. */
 export type ShapeKind = 'cube' | 'sphere' | 'cylinder' | 'nitro'
 /** Physical "personality" class; sliced halves keep their parent's, fracture debris are 'shard'. */
@@ -265,10 +267,17 @@ export const SPHERE_RADIUS = 0.5
 export const CYLINDER_RADIUS = 0.36
 export const CYLINDER_HALF_HEIGHT = 0.6
 
-export function materialRestitution(material: MaterialClass, slider: number): number {
-  return Math.min(1, Math.max(0, slider * MATERIAL_SPECS[material].restitutionScale))
+/** Bounce of a body: the slider, scaled by its shape's personality and its element. */
+export function materialRestitution(material: MaterialClass, slider: number, element: ElementId = 'standard'): number {
+  return Math.min(1, Math.max(0, slider * MATERIAL_SPECS[material].restitutionScale * ELEMENTS[element].restitutionScale))
 }
 
-export function materialFriction(material: MaterialClass, slider: number): number {
-  return Math.min(1, Math.max(0, slider * MATERIAL_SPECS[material].frictionScale))
+/** Friction of a body: the slider, scaled by its shape's personality and its element. */
+export function materialFriction(material: MaterialClass, slider: number, element: ElementId = 'standard'): number {
+  return Math.min(1, Math.max(0, slider * MATERIAL_SPECS[material].frictionScale * ELEMENTS[element].frictionScale))
+}
+
+/** Density of a body: its shape's density, scaled by its element. */
+export function materialDensity(material: MaterialClass, element: ElementId = 'standard'): number {
+  return MATERIAL_SPECS[material].density * ELEMENTS[element].densityScale
 }

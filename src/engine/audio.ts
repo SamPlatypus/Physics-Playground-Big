@@ -25,6 +25,7 @@ const BASE_FREQ = 130.81 // C3
 const MIN_COLLISION_GAP = 0.028 // s between collision voices
 const MIN_SLICE_GAP = 0.04
 const MIN_SHATTER_GAP = 0.04 // two fractures in one physics step → one burst
+const MIN_MELT_GAP = 0.25 // several ice blocks shrinking on one heat tick → one hiss
 
 type VoiceKind =
   | 'collision'
@@ -36,6 +37,7 @@ type VoiceKind =
   | 'launch'
   | 'victory'
   | 'defeat'
+  | 'melt'
 
 interface Voice {
   id: number
@@ -94,6 +96,7 @@ export class AudioManager {
   private lastCollisionAt = -Infinity
   private lastSliceAt = -Infinity
   private lastShatterAt = -Infinity
+  private lastMeltAt = -Infinity
   private frozen = false
   private _muted: boolean
   private _stub = false
@@ -338,6 +341,30 @@ export class AudioManager {
     this.source(v, this.noiseSource(bp), t, t + 0.13)
   }
 
+  /** Ice melt step: a short, soft steam hiss (band-passed noise falling in pitch). */
+  melt(): void {
+    const ctx = this.ctx
+    const now = ctx?.currentTime ?? performance.now() / 1000
+    if (now - this.lastMeltAt < MIN_MELT_GAP) return
+    this.lastMeltAt = now
+    this.meltCues++
+    const v = this.voice('melt')
+    this.record({ kind: 'melt', value: 1, voiced: !!v, freq: 5200 })
+    if (!v || !ctx) return
+    const t = ctx.currentTime
+    v.gain.gain.setValueAtTime(0.0008, t)
+    v.gain.gain.exponentialRampToValueAtTime(0.22, t + 0.04)
+    v.gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.36)
+    const bp = ctx.createBiquadFilter()
+    bp.type = 'bandpass'
+    bp.frequency.setValueAtTime(5200, t)
+    bp.frequency.exponentialRampToValueAtTime(2400, t + 0.34)
+    bp.Q.value = 0.9
+    bp.connect(v.gain)
+    v.nodes.push(bp)
+    this.source(v, this.noiseSource(bp), t, t + 0.37)
+  }
+
   /** Nitro: sub-bass boom + filtered noise burst. Each chain hop is pitched a little higher. */
   explosion(hop: number): void {
     const ctx = this.ctx
@@ -515,6 +542,8 @@ export class AudioManager {
 
   /** Puzzle result cues played so far (diagnostics: the event log is short). */
   readonly resultCues = { victory: 0, defeat: 0 }
+  /** Melt hisses that got past the rate limit (diagnostics). */
+  meltCues = 0
 
   private record(e: AudioEvent): void {
     this.log.push(e)
