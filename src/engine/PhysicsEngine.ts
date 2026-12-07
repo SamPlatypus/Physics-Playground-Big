@@ -535,6 +535,14 @@ export class PhysicsEngine {
   private calmTime = 0
 
   private needsRender = true
+  /**
+   * Set while a snapshot is being encoded. Chrome encodes toBlob() PNGs in main-thread
+   * idle time and only forces completion after ~5 s; with a continuously animating scene
+   * (the puzzle marker, pulsing Nitro) on a slow device there is no idle time, so the
+   * frame loop skips rendering until the blob arrives (physics keeps stepping).
+   */
+  private captureHold = 0
+  private captureToken = 0
   private shadowDirty = true
   private animating = false
   /** True while any body was awake on the last physics step (render every frame to interpolate). */
@@ -1735,10 +1743,22 @@ export class PhysicsEngine {
     this.updateVisuals(1, 0, performance.now() / 1000)
     this.renderer.shadowMap.needsUpdate = true
     this.renderer.render(this.scene, this.camera)
+    // Hold the view on this frame while it encodes (at most 4 s), then render again.
+    const token = ++this.captureToken
+    this.captureHold = performance.now() + 4000
+    const release = () => {
+      if (this.captureToken !== token) return
+      this.captureHold = 0
+      this.needsRender = true
+    }
     const blob = new Promise<Blob | null>((resolve) => {
       try {
-        this.canvas.toBlob((b) => resolve(b), 'image/png')
+        this.canvas.toBlob((b) => {
+          release()
+          resolve(b)
+        }, 'image/png')
       } catch {
+        release()
         resolve(null)
       }
     })
@@ -2772,7 +2792,11 @@ export class PhysicsEngine {
     if (this.markedTarget()) fx = true // the marker bobs
     this.laser.update(now, dt)
 
-    if (this.needsRender || this.animating || this.hasMotion || this.drag || this.launch || fx) {
+    if (this.captureHold && now >= this.captureHold) {
+      this.captureHold = 0
+      this.needsRender = true
+    }
+    if (!this.captureHold && (this.needsRender || this.animating || this.hasMotion || this.drag || this.launch || fx)) {
       this.updateVisuals(this.frozen ? 1 : this.accumulator / FIXED_DT, dt, time)
       if (this.shadowDirty) {
         this.renderer.shadowMap.needsUpdate = true
