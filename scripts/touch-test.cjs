@@ -2452,29 +2452,103 @@ let crashState = null
     const embersOk = (r) => r.lit === 'ignited' && r.reason === 'shatter' && r.shards.length >= 2 && r.shards.every((b) => b && b[0] && b[1] && !b[2] && b[3] >= 0.999) && r.burning === 0
     check('fire 6: burning wood shattered by a Nitro blast breaks into embers', embersOk(e6n) && e6n.burnOuts === 0, JSON.stringify(e6n))
     check('fire 6: burning wood shattered by a flick into the floor breaks into embers', embersOk(e6f), JSON.stringify(e6f))
+    // ---- 4A-2b test 1: sliced burning wood — both halves carry on the burn (replaces 4A-2a's charred halves) ----
     await fresh()
     const e6s = await ev(() => {
       const e = window.__playground
       const fx = window.__fx
+      e.setDestructible(false) // burn-outs char in place: any ember at all would come from the slice
       const hot = e.debugSpawnAt('cube', -1.6, 0.475, 0, 0, 'wood')
       const cold = e.debugSpawnAt('cube', 1.6, 0.475, 0, 0, 'wood')
       e.debugAdvance(0.8)
       e.debugTorch(hot)
-      e.debugAdvance(1)
-      const n0 = e.debugSnapshot().bodies.length
+      fx.ticks(20)
+      const parent = fx.body(hot)
       const halves = e.debugSlice(hot)
       const cut = e.debugSlice(cold)
-      fx.ticks(20) // 2 s: the halves stay out
+      const look = (b) => b && { burning: b.burning, hasBurned: b.hasBurned, flammable: b.flammable, ember: b.isEmber, debris: b.isDebris, pin: b.pin, temp: b.temp, burnTicks: b.burnTicks, char: +b.char.toFixed(3) }
+      const born = fx.bodies(halves).map(look)
+      const slices = e.debugSnapshot().fire.ignitions.filter((g) => g.cause === 'slice').map((g) => g.id)
+      // Run to the end of both burns: each should end exactly (60 − parent ticks) ticks later.
+      const endedAt = {}
+      let maxEmbers = 0
+      for (let k = 1; k <= 60 && Object.keys(endedAt).length < 2; k++) {
+        fx.tick()
+        for (const b of fx.bodies(halves)) if (b && b.hasBurned && !(b.id in endedAt)) endedAt[b.id] = k
+        maxEmbers = Math.max(maxEmbers, e.debugSnapshot().fire.embers)
+      }
       const s = e.debugSnapshot()
-      const pick = (ids) => (ids ?? []).map((k) => s.bodies.find((b) => b.id === k)).map((b) => b && { burning: b.burning, hasBurned: b.hasBurned, flammable: b.flammable, ember: b.isEmber, debris: b.isDebris, pin: b.pin, char: b.char })
-      return { n0, halves: pick(halves), cold: pick(cut), embers: s.fire.embers, burning: s.fire.burning, crumbles: s.fire.crumbles.length, ignitions: s.fire.ignitions.length }
+      const after = fx.bodies(halves).map(look)
+      return {
+        parent: { burnTicks: parent.burnTicks, char: +parent.char.toFixed(3) },
+        born,
+        slices: slices.join() === halves.join(),
+        endedAt: halves.map((id) => endedAt[id] ?? null),
+        outcomes: halves.map((id) => s.fire.burnOuts.find((o) => o.id === id)?.outcome ?? null),
+        after,
+        maxEmbers,
+        crumbles: s.fire.crumbles.length,
+        relight: halves.map((id) => e.debugTorch(id)),
+        cold: fx.bodies(cut).map(look),
+      }
     })
     check(
-      'fire 6: slicing burning wood makes two charred halves: not burning, unpinned, never relit, no embers',
-      e6s.halves.length === 2 && e6s.halves.every((b) => b && !b.burning && b.hasBurned && !b.flammable && !b.ember && !b.debris && b.pin === null && b.char === 1) && e6s.embers === 0 && e6s.burning === 0 && e6s.crumbles === 0 && e6s.ignitions === 1,
-      JSON.stringify(e6s),
+      'fire 2b-1: slicing burning wood: both halves keep burning with the parent\'s remaining burn time (not embers)',
+      e6s.born.length === 2 && e6s.born.every((b) => b && b.burning && !b.hasBurned && !b.ember && !b.debris && b.pin === 1 && b.temp === 1 && b.burnTicks === e6s.parent.burnTicks && b.char === e6s.parent.char) && e6s.parent.burnTicks >= 19 && e6s.slices,
+      JSON.stringify({ parent: e6s.parent, born: e6s.born }),
     )
-    check('fire 6: halves of unburned wood stay flammable', e6s.cold.length === 2 && e6s.cold.every((b) => b && b.flammable && !b.hasBurned && b.char === 0), JSON.stringify(e6s.cold))
+    check(
+      'fire 2b-1: the halves burn out together when the parent would have, char like any burn, make no embers and never burn again',
+      e6s.endedAt.every((k) => k === 60 - e6s.parent.burnTicks) && e6s.outcomes.join() === 'char,char' && e6s.after.every((b) => b && !b.burning && b.hasBurned && !b.flammable && b.pin === null && b.char === 1) && e6s.maxEmbers === 0 && e6s.crumbles === 0 && e6s.relight.join() === 'ignored,ignored',
+      JSON.stringify({ endedAt: e6s.endedAt, want: 60 - e6s.parent.burnTicks, outcomes: e6s.outcomes, maxEmbers: e6s.maxEmbers, relight: e6s.relight }),
+    )
+    check('fire 2b-1: halves of unburned wood stay flammable', e6s.cold.length === 2 && e6s.cold.every((b) => b && b.flammable && !b.hasBurned && !b.burning && b.char === 0), JSON.stringify(e6s.cold))
+    await fresh()
+    const e6c = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      // With Destructible on, burning halves crumble into embers when their time is up.
+      const hot = e.debugSpawnAt('cube', 0, 0.475, 0, 0, 'wood')
+      e.debugAdvance(0.8)
+      e.debugTorch(hot)
+      fx.ticks(30)
+      const halves = e.debugSlice(hot)
+      const embersAtSlice = e.debugSnapshot().fire.embers
+      const t0 = e.simTime
+      while (e.debugSnapshot().fire.crumbles.length < 2 && e.simTime - t0 < 4) e.debugAdvance(1 / 60)
+      const s = e.debugSnapshot()
+      const c = s.fire.crumbles.filter((x) => halves.includes(x.id))
+      return { embersAtSlice, crumbles: c.map((x) => [x.reason, x.embers.length]), at: +(e.simTime - t0).toFixed(2), embers: s.fire.embers }
+    })
+    check(
+      'fire 2b-1: with Destructible on, burning halves crumble into embers when their time runs out',
+      e6c.embersAtSlice === 0 && e6c.crumbles.length === 2 && e6c.crumbles.every(([r, n]) => r === 'burn-out' && n >= 2) && e6c.at <= 3.1 && e6c.embers >= 4,
+      JSON.stringify(e6c),
+    )
+    await fresh()
+    const e6k = await ev(() => {
+      const e = window.__playground
+      const fx = window.__fx
+      e.setDestructible(false)
+      const ids = []
+      for (let i = 0; i < 24; i++) ids.push(e.debugSpawnAt('cube', ((i % 5) - 2) * 1.5, 0.475, (Math.floor(i / 5) - 2) * 1.5, 0, 'wood'))
+      e.debugAdvance(1)
+      ids.forEach((id) => e.debugTorch(id))
+      fx.ticks(10)
+      const halves = e.debugSlice(ids[12])
+      const s0 = e.debugSnapshot()
+      const look = (b) => b && { burning: b.burning, hasBurned: b.hasBurned, pin: b.pin, temp: b.temp, flammable: b.flammable, char: b.char }
+      const born = fx.bodies(halves).map(look)
+      fx.ticks(10)
+      const later = fx.bodies(halves).map(look)
+      const s = e.debugSnapshot()
+      return { burning0: s0.fire.burning, born, later, max: s.fire.maxBurning, embers: s.fire.embers, slices: s.fire.ignitions.filter((g) => g.cause === 'slice').map((g) => g.id) }
+    })
+    check(
+      'fire 2b-1: at the cap a sliced fire keeps one burning half (the parent\'s slot); the other goes straight to charred and unpinned',
+      e6k.burning0 === 24 && e6k.max === 24 && e6k.born[0]?.burning && e6k.born[0].pin === 1 && e6k.born[1] && !e6k.born[1].burning && e6k.born[1].hasBurned && e6k.born[1].pin === null && !e6k.born[1].flammable && e6k.born[1].char === 1 && e6k.later[1].temp < e6k.born[1].temp && !e6k.later[1].burning && e6k.embers === 0 && e6k.slices.length === 1,
+      JSON.stringify(e6k),
+    )
 
     // ---- 7. Loop test: one block lit in a dense 40-block wood pile, 60 s of sim ----
     await fresh()

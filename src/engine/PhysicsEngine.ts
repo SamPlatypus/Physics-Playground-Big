@@ -661,7 +661,8 @@ export class PhysicsEngine {
   private readonly fireLog: {
     id: number
     time: number
-    cause: 'torch' | 'spread'
+    /** 'slice': a half of burning wood carrying on its parent's burn (not a new ignition). */
+    cause: 'torch' | 'spread' | 'slice'
     isDebris: boolean
     burningAfter: number
     sleeping: boolean
@@ -2992,6 +2993,9 @@ export class PhysicsEngine {
     if (!layout) return false
     const totalVolume = layout[0].volume + layout[1].volume
     const parentMass = obj.mass
+    // Burning wood: both halves carry on the parent's burn (its remaining time), each in
+    // its own slot under the cap. A body already crumbling has burned out: halves char.
+    const burnTicks = obj.burning && !obj.crumbling ? obj.burnTicks : -1
     this.despawn(obj, 'instant')
     if (!this.ensureCapacity(2)) return true
 
@@ -3006,8 +3010,8 @@ export class PhysicsEngine {
         temp: obj.temp,
         melt: obj.melt,
         meltSteps: obj.meltSteps,
-        // Slicing burning wood puts it out: both halves are charred (unpinned, cooling
-        // from T = 1), never embers and never a second burn. Unburned halves stay flammable.
+        // Halves are never embers (not debris). Unburned halves stay flammable; halves of
+        // burned wood stay charred; halves of burning wood are set alight below.
         hasBurned: obj.hasBurned || obj.burning,
         pos,
         quat,
@@ -3021,6 +3025,12 @@ export class PhysicsEngine {
         grace: 0.3,
       })
       half.heat = 1
+      if (burnTicks >= 0) {
+        // The parent's slot was freed with it, so the first half always fits; the second
+        // burns only if another slot is free, else it stays charred (unpinned, cooling).
+        if (this.burningCount() < FIRE.maxBurning) this.continueBurn(half, burnTicks)
+        else this.refreshHeatLook(half)
+      }
       // Slight separation impulse perpendicular to the cut.
       const push = child.push.clone().applyQuaternion(parent.quat).multiplyScalar(SLICE_SEPARATION_SPEED * half.mass)
       half.body!.applyImpulse({ x: push.x, y: push.y, z: push.z }, true)
@@ -3457,6 +3467,26 @@ export class PhysicsEngine {
     if (this.fireLog.length > 512) this.fireLog.shift()
     this.markActive()
     return true
+  }
+
+  /**
+   * A half of sliced burning wood carries on its parent's burn: burning from the same
+   * tick count (the parent's remaining time), pinned at T = 1. It is not a new ignition
+   * (no whoosh, no buzz) and, like any burn, ends in a crumble or char.
+   */
+  private continueBurn(o: PhysObject, burnTicks: number): void {
+    o.hasBurned = false
+    o.burning = true
+    o.burnTicks = burnTicks
+    o.exposureTicks = 0
+    o.exposureGap = 0
+    this.holdTemp(o, 1)
+    this.refreshHeatLook(o)
+    const burning = this.burningCount()
+    if (burning > this.fireStats.maxBurning) this.fireStats.maxBurning = burning
+    this.fireLog.push({ id: o.id, time: this.simTime, cause: 'slice', isDebris: o.isDebris, burningAfter: burning, sleeping: !!o.body?.isSleeping(), sources: [] })
+    if (this.fireLog.length > 512) this.fireLog.shift()
+    this.markActive()
   }
 
   /**

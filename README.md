@@ -38,7 +38,7 @@ To try it on an Android phone, open the dev server's network URL in Chrome. For 
 | **Themes** | **Industrial** (default): charcoal, hazard yellow, safety orange, concrete. **Neon Synth**: dark violet, hot pink, cyan, lime. **Pastel Clay**: terracotta, sage, peach, sky blue. **Blueprint**: navy, white grid, wireframe shades. A theme retints the arena, lights and UI accent, and recolours every live body. |
 | **Materials** | The material chip opens a sheet with four cards: **Standard** (the classic shapes), **Wood** (light and grippy; it burns), **Ice** (slippery and slightly see-through; melts when hot) and **Metal** (heavy and dead; glows when hot). The choice applies to every new body, Nitro included, and is remembered. Each material keeps its own tint, roughness and metalness in all four themes. |
 | **Heat** | Temperature runs from 0 (ambient) to 1. Heat flows between bodies in real contact and fades slowly back to ambient. Metal conducts five times faster than the other materials. Above 0.3 metal glows, from cherry red to yellow-orange. Above 0.4 ice gets a water sheen and melts: it shrinks by 15% five times, with a short hiss each time, and then dissolves. Heat comes from the Torch and from fire. |
-| **Fire** | Sandbox only. A Torch tap lights intact wood that has never burned. A burning block is held at T = 1 for 6 s, glowing orange and darkening, then it has burned for good. With **Destructible** on it crumbles into embers; with it off it chars in place, dark and cooling. Fire spreads only through contact: wood that touches a burning block, metal above 0.7 or an ember above 0.4 for 1 s catches. At most 24 blocks burn at once; a block that is ready while the fire is at the cap catches as soon as a slot frees. Embers are debris that glow with their heat, cool fast (0.3/s), conduct like anything else and fade like any debris. Nothing that is debris ever catches fire. |
+| **Fire** | Sandbox only. A Torch tap lights intact wood that has never burned. A burning block is held at T = 1 for 6 s, glowing orange and darkening, then it has burned for good. With **Destructible** on it crumbles into embers; with it off it chars in place, dark and cooling. Fire spreads only through contact: wood that touches a burning block, metal above 0.7 or an ember above 0.4 for 1 s catches. At most 24 blocks burn at once; a block that is ready while the fire is at the cap catches as soon as a slot frees. Embers are debris that glow with their heat, cool fast (0.3/s), conduct like anything else and fade like any debris. Nothing that is debris ever catches fire. Slicing a burning block gives two burning halves that finish its burn. |
 | **Freeze** | Stops `world.step()` while rendering continues: orbit, pinch and two-finger pan around the paused moment. Heat, melting and fire pause too, and the Torch can't be used. Sounds and the singularity drone cut out immediately. |
 | **Save / load** | Three `localStorage` slots. Debris is never saved; sliced halves keep their cut shape. Each body's material is saved, and so is whether wood has burned (a block burning at save time saves as charred), but temperature, pins and melt progress are not: a loaded scene comes back cold, with no fire. Saves from before materials load as Standard. A loaded scene comes back frozen with zero velocity, and bodies that were at rest come back asleep. |
 | **Snapshot** | Renders a clean full-frame image, encodes it as PNG, and opens a preview with **Download** (and **Share** where the browser supports sharing files). |
@@ -203,7 +203,12 @@ Fire is the first heat source in the normal UI. This pass is the logic and the l
   - *Destructible off:* it chars in place. It goes dark, is unpinned, cools normally and makes no embers. Turning Destructible off while a body waits to crumble chars it instead.
 - **Shard type comes from the parent at the moment it breaks.** A burning parent makes embers, whether it burned out, was thrown into the floor or was caught in a Nitro blast. Any other parent makes impact shards: debris with the parent's look (charred wood keeps its char), never flammable, conducting and cooling normally.
 - **Embers.** An ember is debris with `isEmber`. It is born at T = 1, charred, with a red glow of 0.6 × T. It conducts like any body, so embers melt ice and heat metal, and it is an ignition source while T > 0.4. Embers cool at 0.3/s, where everything else cools at 0.05/s (`heatTick()` now takes a per-body cooling rate), and they end through the normal debris lifecycle: 2 s slow, 4 s at rest, or 12 s at most. One ember cooling freely on a cold block is still at about 0.48 when the block catches, 1 s later.
-- **Slices (until 4A-2b).** Slicing a burning block puts it out: both halves are charred, unpinned, make no embers and can't burn again. Halves of unburned wood stay flammable.
+- **Slices (Pass 4A-2b; in 4A-2a both halves were simply charred).**
+  - Halves of a burning block both keep burning. Each starts from the parent's burn count, so it has the parent's remaining time, pinned at T = 1, and shows the same char.
+  - Each half takes its own slot under the cap. The parent's slot is freed with it, so the first half always fits. If no other slot is free, the second half goes straight to charred: burned, unpinned and cooling from T = 1.
+  - Halves are never embers. They end like any burn: crumbling into embers with Destructible on, or charring with it off, and they never burn again.
+  - A slice carrying a burn on is logged with cause `slice`. It is not a new ignition.
+  - Halves of unburned wood stay flammable, and halves of a block already crumbling are charred.
 - **The Torch.** Switch it on in the Tools drawer and the drawer closes. The Tools button wears a flame, the three deck tools show unchecked, and a hint reads *Torch · tap wood to light it*. A tap:
   - on intact, never-burned wood lights it, unless 24 are already burning; then it does nothing and isn't queued
   - on metal, ice or Standard sets T = 1 once (no pin)
@@ -321,7 +326,7 @@ The 12 fire unit tests cover:
 
 `npm run test:touch` drives the dev server in an emulated Pixel 7 using real touch events over the Chrome DevTools Protocol. Start `npm run dev` first. It needs Playwright with Chromium available to Node (`npm i -D playwright && npx playwright install chromium` if you don't have it).
 
-The script checks 272 behaviours.
+The script checks 275 behaviours.
 
 **Phase 1**
 
@@ -445,7 +450,13 @@ Like the heat checks, these step the engine with `debugAdvance()` inside a singl
 - **3. No debris fires:** embers touching other embers and impact shards (contacts confirmed) never build exposure or burn.
 - **4. Ember lifecycle:** over 1 s alone, an ember's T falls by exactly e^−0.3 and an impact shard's by e^−0.05; ember glow is 0.6 × T. In Zero-G, where embers never rest, none outlives the 12 s debris cap.
 - **5. Impact shards:** cold wood slammed into the floor breaks into plain shards: debris, not embers, never flammable, uncharred. A Torch tap on each does nothing. Pinned at T = 1 for 10 s and thrown back at a metal block held at T = 1 every second (in Zero-G, so they stay alive), none ever builds exposure or burns.
-- **6. Breaking a fire:** burning wood caught in a Nitro blast, or flicked into the floor, breaks into embers. Slicing burning wood makes two charred halves: not burning, unpinned, no embers, never relit. Halves of unburned wood stay flammable.
+- **6. Breaking a fire:** burning wood caught in a Nitro blast, or flicked into the floor, breaks into embers.
+- **Slicing a fire (4A-2b test 1, replacing 4A-2a's charred-halves check):**
+  - Halves of a block cut 2 s into its burn are both burning, pinned, not embers or debris, with the parent's burn count and char.
+  - Both burn out on the very tick the parent would have, char (Destructible off), make no embers and can't be relit.
+  - With Destructible on, they crumble into embers when their time runs out.
+  - With 24 burning, slicing one keeps the first half burning and the second charred, unpinned and cooling, with the count staying at 24.
+  - Halves of unburned wood stay flammable.
 - **7. Loop test:** a block is lit in a dense 40-block wood pile (built with Destructible off, then switched on), then 60 s of simulation run. No body burns twice, never more than 24 burn at once, the fire goes out (in about 25 s), bodies stay at or under 150, no ignition event is ever on debris, and the physics step p95 stays under 16.7 ms. The step timings are printed as a `BENCH fire pile:` line.
 - **8. Destructible off:** the block chars in place at 6 s, with no embers and no crumble. It stays dark, unpinned and cooling, can't relight against its burning neighbour, and a Torch tap is ignored.
 - **Looks:** across all four themes, twice round:
