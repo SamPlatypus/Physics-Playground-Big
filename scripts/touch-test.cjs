@@ -2116,7 +2116,7 @@ let crashState = null
   }
 
   // =====================================================================
-  // Pass 4A-2a: fire (Torch, burning, spread, embers). No particles or audio yet.
+  // Pass 4A-2a: fire (Torch, burning, spread, embers)
   // =====================================================================
   {
     const ev = (fn, arg) => page.evaluate(fn, arg)
@@ -3211,6 +3211,610 @@ let crashState = null
     await sleep(400)
   }
 
+  // =====================================================================
+  // Pass 4A-2b: fire particles, fire audio and the ignition haptic
+  // (test 1, sliced burning wood, sits with the 4A-2a slice checks above)
+  // =====================================================================
+  {
+    const ev = (fn, arg) => page.evaluate(fn, arg)
+    const fresh = async () => {
+      await ev(() => {
+        const e = window.__playground
+        e.setFrozen(false)
+        e.setGravity(-9.81)
+        e.setDestructible(true)
+        e.debugBlockRecycling(false)
+        e.clearAll()
+        e.debugAdvance(0.4)
+        e.debugFireReset()
+      })
+      await sleep(450)
+    }
+    await closeDrawer()
+    if (await ev(() => window.__audio.muted)) {
+      await page.tap('button[aria-label="Mute sound"]')
+      await sleep(200)
+    }
+    await ev(() => {
+      const e = window.__playground
+      e.setTheme('industrial')
+      e.setMode('interact')
+      e.resetCamera()
+      window.__fx2 = {
+        // `n` wood cubes on the floor, 1.3 apart (not touching), or `gap` apart (0.951: touching).
+        grid: (n, gap = 1.3, cols = 6) => {
+          const rows = Math.ceil(n / cols)
+          const ids = []
+          for (let i = 0; i < n; i++) {
+            const c = i % cols
+            const r = Math.floor(i / cols)
+            ids.push(e.debugSpawnAt('cube', (c - (cols - 1) / 2) * gap, 0.475, (r - (rows - 1) / 2) * gap, 0, 'wood'))
+          }
+          return ids
+        },
+        // Light a wood cube at (x, z) and run it to its burn-out crumble; returns its embers.
+        crumble: (x, z) => {
+          const id = e.debugSpawnAt('cube', x, 0.475, z, 0, 'wood')
+          e.debugAdvance(0.5)
+          e.debugTorch(id)
+          const t0 = e.simTime
+          const found = () => e.debugSnapshot().fire.crumbles.find((c) => c.id === id)
+          while (!found() && e.simTime - t0 < 7) e.debugAdvance(1 / 60)
+          return { id, embers: found()?.embers ?? [] }
+        },
+        P: () => e.debugSnapshot().fire.particles,
+        cues: () => ({ ...window.__audio.fireCues }),
+        crackle: () => window.__audio.fireState,
+        buzz: () => e.debugSnapshot().fire.igniteBuzz,
+        diff: (a, b) => Object.fromEntries(Object.keys(b).map((k) => [k, b[k] - a[k]])),
+      }
+    })
+    const fireState = () => ev(() => ({ ...window.__fx2.crackle(), burning: window.__playground.debugSnapshot().fire.burning }))
+
+    // ---- 2. The pool never holds more than 200 particles ----
+    await fresh()
+    const e2 = await ev(() => {
+      const e = window.__playground
+      const made = e.debugFireFx({ fill: 'spark', n: 300, at: [0, 3, 0] })
+      e.debugAdvance(1.0)
+      return { made, after: window.__fx2.P() }
+    })
+    check(
+      'fire fx 2: the particle pool is capped at 200 (300 spark requests → 200 live, 100 dropped)',
+      e2.made.count === 200 && e2.made.sparks === 200 && e2.made.dropped.spark === 100 && e2.made.peak === 200 && e2.after.count === 0,
+      `live ${e2.made.count}, dropped ${e2.made.dropped.spark}, peak ${e2.made.peak}; 1 s later ${e2.after.count}`,
+    )
+
+    // ---- 3. At the cap flames are kept; smoke, then sparks, give way ----
+    await fresh()
+    const e3 = await ev(() => {
+      const e = window.__playground
+      const { grid, P } = window.__fx2
+      e.setDestructible(false)
+      const ids = grid(24)
+      e.debugAdvance(0.5)
+      e.debugFireReset()
+      e.debugFireFx({ fill: 'smoke', n: 120, at: [0, 4, 0] })
+      const full = e.debugFireFx({ fill: 'spark', n: 80, at: [0, 4, 0] })
+      const smokeMore = e.debugFireFx({ fill: 'smoke', n: 10 }) // pool full: smoke is dropped
+      const sparkMore = e.debugFireFx({ fill: 'spark', n: 10 }) // a spark replaces the oldest smoke
+      const lit = ids.map((id) => e.debugTorch(id))
+      e.debugAdvance(1 / 60) // flames are placed on the next step
+      const flamed = P()
+      const sparkLate = e.debugFireFx({ fill: 'spark', n: 10 }) // no smoke left: sparks are dropped
+      e.debugAdvance(1.2) // the sparks burn out; the flames carry on
+      const later = P()
+      const burning = e.debugSnapshot().fire.burning
+      e.setDestructible(true)
+      const pick = (s) => ({ count: s.count, flames: s.flames, sparks: s.sparks, smoke: s.smoke, dropped: s.dropped, evicted: s.evicted })
+      return { lit: lit.filter((r) => r === 'ignited').length, full: pick(full), smokeMore: pick(smokeMore), sparkMore: pick(sparkMore), flamed: pick(flamed), sparkLate: pick(sparkLate), later: pick(later), burning }
+    })
+    check(
+      'fire fx 3: at the cap, smoke is dropped first, sparks replace smoke, and 24 fires still get all 144 flames',
+      e3.lit === 24 &&
+        e3.full.count === 200 && e3.full.smoke === 120 && e3.full.sparks === 80 &&
+        e3.smokeMore.count === 200 && e3.smokeMore.dropped.smoke === 10 &&
+        e3.sparkMore.sparks === 90 && e3.sparkMore.smoke === 110 && e3.sparkMore.evicted.smoke === 10 &&
+        e3.flamed.flames === 144 && e3.flamed.smoke === 0 && e3.flamed.sparks === 56 && e3.flamed.count === 200 && e3.flamed.evicted.smoke === 120 && e3.flamed.evicted.spark === 34 && e3.flamed.dropped.flame === 0,
+      `full ${e3.full.smoke} smoke + ${e3.full.sparks} sparks; +10 smoke dropped ${e3.smokeMore.dropped.smoke}; +10 sparks → ${e3.sparkMore.sparks} sparks/${e3.sparkMore.smoke} smoke; 24 lit → ${e3.flamed.flames} flames, ${e3.flamed.sparks} sparks, ${e3.flamed.smoke} smoke (evicted ${e3.flamed.evicted.smoke} smoke, ${e3.flamed.evicted.spark} sparks)`,
+    )
+    check(
+      'fire fx 3: with only flames and sparks left, new sparks are dropped and no flame ever is',
+      e3.sparkLate.dropped.spark === 10 && e3.sparkLate.sparks === 56 && e3.later.flames === 144 && e3.later.sparks === 0 && e3.burning === 24 && e3.later.dropped.flame === 0,
+      JSON.stringify({ sparkLate: e3.sparkLate.dropped, later: { flames: e3.later.flames, sparks: e3.later.sparks, count: e3.later.count } }),
+    )
+
+    // ---- 4. Freeze pauses the particles; Clear All and Puzzle entry remove them ----
+    await fresh()
+    const e4 = await ev(async () => {
+      const e = window.__playground
+      const { grid, P } = window.__fx2
+      e.setDestructible(false)
+      const ids = grid(3)
+      e.debugAdvance(0.5)
+      for (const id of ids) e.debugTorch(id)
+      e.debugFireFx({ fill: 'smoke', n: 5, at: [0, 3, 0] })
+      e.debugAdvance(0.5)
+      const pick = (s) => ({ count: s.count, flames: s.flames, clock: s.clock, ageSum: s.ageSum, drawn: s.drawn })
+      const before = pick(P())
+      e.setFrozen(true)
+      await new Promise((r) => setTimeout(r, 800)) // real time passes; frames still render
+      e.debugAdvance(0.3) // forced steps while frozen don't move them either
+      const frozen = pick(P())
+      e.setFrozen(false)
+      e.debugAdvance(0.2)
+      const thawed = pick(P())
+      return { before, frozen, thawed }
+    })
+    check(
+      'fire fx 4: Freeze pauses every particle (clock and ages stand still, still drawn); they resume on unfreeze',
+      e4.before.flames === 18 && e4.frozen.count === e4.before.count && e4.frozen.clock === e4.before.clock && e4.frozen.ageSum === e4.before.ageSum && e4.frozen.drawn > 0 && Math.abs(e4.thawed.clock - e4.before.clock - 0.2) < 0.02 && e4.thawed.ageSum !== e4.before.ageSum,
+      JSON.stringify(e4),
+    )
+    await page.tap('button[aria-label="Clear all bodies"]')
+    await sleep(400)
+    const e4c = await ev(() => {
+      const s = window.__playground.debugSnapshot().fire
+      return { count: s.particles.count, drawn: s.particles.drawn, visible: s.particles.visible, burning: s.burning }
+    })
+    check('fire fx 4: Clear All removes every particle', e4.thawed.count > 0 && e4c.count === 0 && e4c.drawn === 0 && !e4c.visible && e4c.burning === 0, JSON.stringify(e4c))
+    const e4p = await ev(async () => {
+      const e = window.__playground
+      const { grid, P } = window.__fx2
+      const ids = grid(2)
+      e.debugAdvance(0.4)
+      for (const id of ids) e.debugTorch(id)
+      e.debugFireFx({ fill: 'smoke', n: 6, at: [0, 3, 0] })
+      e.debugFireFx({ fill: 'spark', n: 6, at: [0, 3, 0] })
+      e.debugAdvance(0.2)
+      const had = P().count
+      e.enterPuzzle(0)
+      const entered = P().count
+      e.setPuzzleLevel(0)
+      e.resetPuzzle()
+      e.debugAdvance(0.2)
+      e.debugFire(0.82, 0)
+      let max = 0
+      let s = e.debugSnapshot()
+      for (let t = 0; t < 12 && !s.puzzle.result; t += 0.25) {
+        e.debugAdvance(0.25)
+        s = e.debugSnapshot()
+        max = Math.max(max, s.fire.particles.count)
+      }
+      await new Promise((r) => setTimeout(r, 300))
+      const after = { drawn: P().drawn, crackle: window.__audio.fireState.active }
+      e.exitPuzzle()
+      e.setFrozen(false)
+      return { had, entered, result: s.puzzle.result, max, after }
+    })
+    check(
+      'fire fx 4: Puzzle entry removes every particle; a puzzle shot plays as before with no particles or crackle',
+      e4p.had >= 24 && e4p.entered === 0 && e4p.result === 'won' && e4p.max === 0 && e4p.after.drawn === 0 && !e4p.after.crackle,
+      JSON.stringify(e4p),
+    )
+
+    // ---- 5. Smoke puffs: an ember expiring, and a crumble with no room for embers ----
+    await fresh()
+    const e5 = await ev(() => {
+      const e = window.__playground
+      const { embers } = window.__fx2.crumble(0, 0)
+      let seen = 0
+      for (let k = 0; k < 140 && e.debugSnapshot().fire.embers > 0; k++) {
+        e.debugAdvance(0.1)
+        const f = e.debugSnapshot().fire
+        if (!seen && f.smoke.length) seen = f.particles.smoke
+      }
+      const f = e.debugSnapshot().fire
+      return { embers, log: f.smoke, spawned: f.particles.spawned.smoke, seen, left: f.embers }
+    })
+    const perEmber = e5.embers.map((id) => e5.log.filter((x) => x.id === id))
+    check(
+      'fire fx 5: every ember that expires goes up in a smoke puff (4 particles each)',
+      e5.embers.length >= 4 && e5.left === 0 && perEmber.every((l) => l.length === 1 && l[0].cause === 'ember' && l[0].made === 4) && e5.log.length === e5.embers.length && e5.spawned === 4 * e5.embers.length && e5.seen >= 1,
+      `${e5.embers.length} embers → ${e5.log.length} puffs, ${e5.spawned} smoke particles (first puff: ${e5.seen} live)`,
+    )
+    await fresh()
+    const e5z = await ev(() => {
+      const e = window.__playground
+      e.setDestructible(false)
+      const kinds = ['cube', 'sphere', 'cylinder']
+      let wood = -1
+      for (let i = 0; i < 150; i++) {
+        const id = e.debugSpawnAt(kinds[i % 3], ((i % 6) - 2.5) * 1.0, 0.6 + Math.floor(i / 30) * 1.0, ((Math.floor(i / 6) % 5) - 2) * 1.0, 0, i === 0 ? 'wood' : 'standard')
+        if (i === 0) wood = id
+      }
+      e.debugAdvance(2)
+      e.setDestructible(true)
+      e.debugBlockRecycling(true)
+      e.debugFireReset()
+      e.debugTorch(wood)
+      const t0 = e.simTime
+      while (!e.debugSnapshot().fire.crumbles.some((c) => c.id === wood) && e.simTime - t0 < 7) e.debugAdvance(1 / 60)
+      e.debugAdvance(0.1)
+      const f = e.debugSnapshot().fire
+      e.debugBlockRecycling(false)
+      const c = f.crumbles.find((x) => x.id === wood)
+      return { crumble: c && c.embers.length, log: f.smoke, smoke: f.particles.smoke, spawned: f.particles.spawned.smoke, bodies: e.debugSnapshot().bodies.length }
+    })
+    check(
+      'fire fx 5: a zero-fragment crumble at the body cap leaves a smoke puff where the body was (8 particles)',
+      e5z.crumble === 0 && e5z.log.length === 1 && e5z.log[0].cause === 'crumble' && e5z.log[0].made === 8 && e5z.spawned === 8 && e5z.smoke === 8 && e5z.bodies === 149,
+      JSON.stringify(e5z),
+    )
+
+    // ---- 6. Crackle: gain ∝ √(burning), fades at 0 fires and on Freeze, back on unfreeze ----
+    await fresh()
+    const c0 = await ev(() => {
+      const e = window.__playground
+      e.setDestructible(false)
+      window.__c6 = window.__fx2.grid(6)
+      e.debugAdvance(0.5)
+      const cues = window.__fx2.cues()
+      e.debugTorch(window.__c6[0])
+      return { cues, st: window.__fx2.crackle() }
+    })
+    await sleep(500)
+    const c1 = await fireState()
+    await ev(() => window.__c6.slice(1, 4).forEach((id) => window.__playground.debugTorch(id)))
+    await sleep(500)
+    const c4 = await fireState()
+    await ev(() => window.__playground.setFrozen(true))
+    const cf0 = await fireState()
+    await sleep(800)
+    const cf1 = await fireState()
+    await ev(() => window.__playground.setFrozen(false))
+    await sleep(500)
+    const cu = await fireState()
+    let co0 = null
+    for (let k = 0; k < 90 && !co0; k++) {
+      const st = await fireState()
+      if (st.burning === 0) co0 = st
+      else await sleep(100)
+    }
+    await sleep(100)
+    const co1 = await fireState()
+    await sleep(700)
+    const co2 = await fireState()
+    const c6cues = await ev((before) => window.__fx2.diff(before, window.__fx2.cues()), c0.cues)
+    const near = (a, b) => Math.abs(a - b) <= 0.06 * b
+    check(
+      'fire fx 6: the crackle fades in with the first fire and its gain tracks √(burning): 0.07 at 1, 0.14 at 4',
+      c0.st.active && c1.burning === 1 && near(c1.target, 0.07) && near(c1.level, c1.target) && c4.burning === 4 && near(c4.target, 0.14) && near(c4.level, c4.target) && Math.abs(c4.target / c1.target - 2) < 1e-6,
+      `1 fire: target ${c1.target.toFixed(3)}, live ${c1.level.toFixed(3)}; 4 fires: target ${c4.target.toFixed(3)}, live ${c4.level.toFixed(3)}`,
+    )
+    check(
+      'fire fx 6: Freeze fades the crackle out; unfreezing brings it back at the same level',
+      !cf0.active && cf0.fading && cf0.level > 0.05 && !cf1.active && cf1.level === 0 && cu.active && near(cu.target, 0.14) && near(cu.level, 0.14),
+      JSON.stringify({ frozen: [cf0.level.toFixed(3), cf1.level], thawed: [cu.target.toFixed(3), cu.level.toFixed(3)] }),
+    )
+    check(
+      'fire fx 6: when the last fire goes out the crackle fades over about 0.5 s, then stops',
+      co0 && !co0.active && co0.level > 0 && co1.level > 0 && co1.level < co0.level && co2.level === 0 && !co2.active && !co2.fading && c6cues.crackleStarts === 2 && c6cues.crackleStops === 2,
+      JSON.stringify({ out: co0 && co0.level.toFixed(3), plus100ms: co1.level.toFixed(3), plus800ms: co2.level, starts: c6cues.crackleStarts, stops: c6cues.crackleStops }),
+    )
+    const c6c = await ev(async () => {
+      const e = window.__playground
+      e.clearAll()
+      e.debugAdvance(0.4)
+      await new Promise((r) => setTimeout(r, 300))
+      const ids = window.__fx2.grid(2)
+      e.debugAdvance(0.4)
+      ids.forEach((id) => e.debugTorch(id))
+      await new Promise((r) => setTimeout(r, 400))
+      const lit = window.__fx2.crackle()
+      const stops = window.__audio.fireCues.crackleStops
+      e.clearAll()
+      const cleared = window.__fx2.crackle()
+      await new Promise((r) => setTimeout(r, 350))
+      return { lit, cleared, after: window.__fx2.crackle(), stopped: window.__audio.fireCues.crackleStops - stops }
+    })
+    await sleep(450)
+    const c6p = await ev(async () => {
+      const e = window.__playground
+      const ids = window.__fx2.grid(2)
+      e.debugAdvance(0.4)
+      ids.forEach((id) => e.debugTorch(id))
+      await new Promise((r) => setTimeout(r, 400))
+      const lit = window.__fx2.crackle()
+      e.enterPuzzle(0)
+      const entered = window.__fx2.crackle()
+      e.debugAdvance(1)
+      await new Promise((r) => setTimeout(r, 350))
+      const after = window.__fx2.crackle()
+      e.exitPuzzle()
+      e.setFrozen(false)
+      return { lit, entered, after }
+    })
+    check(
+      'fire fx 6: Clear All and Puzzle entry stop the crackle',
+      c6c.lit.active && !c6c.cleared.active && c6c.cleared.burning === 0 && c6c.stopped === 1 && c6c.after.level === 0 && !c6c.after.fading && c6p.lit.active && !c6p.entered.active && c6p.after.level === 0 && !c6p.after.active,
+      JSON.stringify({ clear: [c6c.lit.level.toFixed(3), c6c.after.level], puzzle: [c6p.lit.level.toFixed(3), c6p.after.level] }),
+    )
+
+    // ---- 7 & 9. A fast spread in real time: whooshes ≤ 4 a second, ignition buzzes ≤ 1 per 500 ms ----
+    await fresh()
+    await sleep(1100) // an empty whoosh window
+    const s7 = await ev(() => {
+      const e = window.__playground
+      e.setDestructible(false)
+      const ids = window.__fx2.grid(25, 0.951, 5) // 5 × 5, every neighbour touching
+      e.debugAdvance(1)
+      e.debugFireReset()
+      window.__vib.length = 0
+      const start = { cues: window.__fx2.cues(), buzz: window.__fx2.buzz(), times: window.__audio.whooshTimes.length }
+      e.debugTorch(ids[12])
+      return start
+    })
+    await sleep(4500)
+    const e7 = await ev((start) => {
+      const e = window.__playground
+      const f = e.debugSnapshot().fire
+      const times = window.__audio.whooshTimes.slice(-(window.__audio.fireCues.whoosh - start.cues.whoosh))
+      let worst = 0
+      for (let i = 0; i < times.length; i++) worst = Math.max(worst, times.filter((t) => t >= times[i] && t < times[i] + 1).length)
+      const buzzes = window.__vib.filter((v) => v.p === 15).map((v) => v.t)
+      const gaps = buzzes.slice(1).map((t, i) => t - buzzes[i])
+      return {
+        ignitions: f.ignitions.length,
+        span: f.ignitions.length ? f.ignitions[f.ignitions.length - 1].time - f.ignitions[0].time : 0,
+        cues: window.__fx2.diff(start.cues, window.__fx2.cues()),
+        buzz: window.__fx2.diff(start.buzz, window.__fx2.buzz()),
+        worst,
+        buzzes: buzzes.length,
+        minGap: gaps.length ? Math.min(...gaps) : null,
+      }
+    }, s7)
+    await ev(() => window.__playground.setDestructible(true))
+    check(
+      'fire fx 7: a fast spread asks for a whoosh on every ignition, but at most 4 play in any second',
+      e7.ignitions >= 12 && e7.cues.whoosh + e7.cues.whooshLimited === e7.ignitions && e7.cues.whooshLimited >= 1 && e7.worst <= 4 && e7.cues.whooshVoiced === e7.cues.whoosh,
+      `${e7.ignitions} ignitions in ${e7.span.toFixed(1)} s → ${e7.cues.whoosh} whooshes (${e7.cues.whooshLimited} skipped), at most ${e7.worst} in any 1 s`,
+    )
+    check(
+      'fire fx 9: during the spread the ignition buzz (15 ms) fires at most once per 500 ms',
+      e7.buzz.requested === e7.ignitions && e7.buzz.buzzed === e7.buzzes && e7.buzzes >= 2 && e7.buzzes < e7.ignitions && e7.minGap >= 499,
+      `${e7.buzz.requested} ignitions → ${e7.buzzes} buzzes, closest ${e7.minGap?.toFixed(0)} ms apart`,
+    )
+
+    // ---- 8, 9 & 10. Torch bursts, Mute, and the fizz at the 24-fire cap ----
+    await fresh()
+    const t8a = await ev(() => {
+      const e = window.__playground
+      e.setDestructible(false)
+      window.__t8 = window.__fx2.grid(25)
+      e.debugAdvance(0.5)
+      e.debugFireReset()
+      window.__vib.length = 0
+      const buzz0 = window.__fx2.buzz()
+      const cues0 = window.__fx2.cues()
+      const lit = window.__t8.slice(0, 5).map((id) => e.debugTorch(id))
+      return { lit, buzz: window.__fx2.diff(buzz0, window.__fx2.buzz()), vib: window.__vib.map((v) => v.p), cues0, buzz0 }
+    })
+    await sleep(600)
+    const t8b = await ev(() => {
+      const e = window.__playground
+      const r = e.debugTorch(window.__t8[5])
+      return { r, vib: window.__vib.map((v) => v.p) }
+    })
+    check(
+      'fire fx 9: five Torch ignitions at once give one 15 ms buzz; another 600 ms later gives a second',
+      t8a.lit.every((r) => r === 'ignited') && t8a.buzz.requested === 5 && t8a.buzz.buzzed === 1 && t8a.vib.join() === '15' && t8b.r === 'ignited' && t8b.vib.join() === '15,15',
+      JSON.stringify({ burst: t8a.buzz, vib: t8b.vib }),
+    )
+    await sleep(300)
+    const m0 = await fireState()
+    await page.tap('button[aria-label="Mute sound"]')
+    await sleep(150)
+    const m1 = await ev(() => {
+      const e = window.__playground
+      const st = window.__fx2.crackle()
+      const cues = window.__fx2.cues()
+      const lit = window.__t8.slice(6, 24).map((id) => e.debugTorch(id))
+      const capped = e.debugTorch(window.__t8[24])
+      return { st, master: window.__audio.masterLevel, muted: window.__audio.muted, lit: lit.filter((r) => r === 'ignited').length, capped, cues: window.__fx2.diff(cues, window.__fx2.cues()), crackle: window.__fx2.crackle(), burning: e.debugSnapshot().fire.burning }
+    })
+    check(
+      'fire fx 10: Mute cuts the crackle and silences whooshes and the fizz (cues still counted, none voiced)',
+      m0.active && m1.muted && m1.master === 0 && !m1.st.active && m1.st.level === 0 && m1.lit === 18 && m1.burning === 24 && m1.cues.whoosh + m1.cues.whooshLimited === 18 && m1.cues.whooshVoiced === 0 && m1.capped === 'capped' && m1.cues.fizz === 1 && m1.cues.fizzVoiced === 0 && !m1.crackle.active,
+      JSON.stringify({ before: m0.level.toFixed(3), muted: m1.st.level, cues: m1.cues }),
+    )
+    await page.tap('button[aria-label="Mute sound"]')
+    await sleep(500)
+    const f8 = await ev(() => {
+      const e = window.__playground
+      const s0 = e.debugSnapshot().fire
+      const cues = window.__fx2.cues()
+      const buzz = window.__fx2.buzz()
+      const vib = window.__vib.length
+      const r = e.debugTorch(window.__t8[24])
+      const s = e.debugSnapshot().fire
+      const b = e.debugSnapshot().bodies.find((x) => x.id === window.__t8[24])
+      return {
+        r,
+        crackle: window.__fx2.crackle(),
+        cues: window.__fx2.diff(cues, window.__fx2.cues()),
+        buzz: window.__fx2.diff(buzz, window.__fx2.buzz()),
+        newVib: window.__vib.length - vib,
+        ignitions: s.ignitions.length - s0.ignitions.length,
+        burning: s.burning,
+        body: { burning: b.burning, flammable: b.flammable, hasBurned: b.hasBurned },
+      }
+    })
+    check(
+      'fire fx 10: unmuted, the crackle comes back at the 24-fire level',
+      f8.crackle.active && Math.abs(f8.crackle.target - 0.07 * Math.sqrt(24)) < 1e-9,
+      `target ${f8.crackle.target.toFixed(3)}, live ${f8.crackle.level.toFixed(3)}`,
+    )
+    check(
+      'fire fx 8: a wood tap at the 24-fire cap plays a fizz and nothing ignites (nothing queued)',
+      f8.r === 'capped' && f8.cues.fizz === 1 && f8.cues.fizzVoiced === 1 && f8.cues.whoosh === 0 && f8.ignitions === 0 && f8.burning === 24 && !f8.body.burning && f8.body.flammable && !f8.body.hasBurned,
+      JSON.stringify(f8),
+    )
+    check('fire fx 9: the fizz triggers no haptic', f8.buzz.requested === 0 && f8.newVib === 0, JSON.stringify({ buzz: f8.buzz, vib: f8.newVib }))
+
+    // ---- 11. A photo snapshot includes the particles ----
+    await fresh()
+    const e11 = await ev(async () => {
+      const e = window.__playground
+      e.setDestructible(false)
+      const ids = window.__fx2.grid(6)
+      e.debugAdvance(0.5)
+      ids.forEach((id) => e.debugTorch(id))
+      e.debugAdvance(0.6)
+      e.setFrozen(true)
+      await new Promise((r) => setTimeout(r, 700)) // let the blocks' pop-in finish (it runs in real time)
+      const grab = async () => {
+        const blob = await e.capturePhoto()
+        const bmp = await createImageBitmap(blob)
+        const oc = new OffscreenCanvas(bmp.width, bmp.height)
+        const c = oc.getContext('2d')
+        c.drawImage(bmp, 0, 0)
+        return { w: bmp.width, h: bmp.height, data: c.getImageData(0, 0, bmp.width, bmp.height).data, drawn: e.debugSnapshot().fire.particles.drawn }
+      }
+      const shown = await grab()
+      e.debugFireFx({ hidden: true })
+      const hidden = await grab()
+      e.debugFireFx({ hidden: false })
+      const again = await grab()
+      const compare = (a, b) => {
+        let diff = 0
+        let warm = 0
+        for (let i = 0; i < a.length; i += 4) {
+          if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 30) {
+            diff++
+            if (a[i] > a[i + 2] + 40) warm++
+          }
+        }
+        return { diff, warm }
+      }
+      const withVsWithout = compare(shown.data, hidden.data)
+      const control = compare(shown.data, again.data)
+      e.setFrozen(false)
+      return { drawn: [shown.drawn, hidden.drawn, again.drawn], size: [shown.w, shown.h], withVsWithout, control }
+    })
+    check(
+      'fire fx 11: a photo snapshot includes the particles (warm pixels that vanish when they are hidden)',
+      e11.drawn[0] >= 36 && e11.drawn[1] === 0 && e11.drawn[2] === e11.drawn[0] && e11.withVsWithout.diff >= 200 && e11.withVsWithout.warm >= e11.withVsWithout.diff * 0.5 && e11.control.diff <= e11.withVsWithout.diff * 0.02,
+      `${e11.size.join('×')} photo, ${e11.drawn[0]} particles drawn; ${e11.withVsWithout.diff} px differ without them (${e11.withVsWithout.warm} warm); control ${e11.control.diff} px`,
+    )
+
+    // ---- 12 (and 2). The 40-block loop test with particles on: rules, the 200 cap, and timing ----
+    await fresh()
+    const pile = await ev(() => {
+      const e = window.__playground
+      e.setDestructible(false)
+      let seed = 7
+      const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+      const ids = []
+      for (let batch = 0; batch < 5; batch++) {
+        for (let i = 0; i < 8; i++) {
+          const gx = (i % 3) - 1
+          const gz = Math.floor(i / 3) - 1
+          ids.push(e.debugSpawnAt('cube', gx * 1.02 + (rnd() - 0.5) * 0.3, 2.2 + batch * 0.9 + (i % 2) * 1.1, gz * 1.02 + (rnd() - 0.5) * 0.3, rnd() * Math.PI, 'wood'))
+        }
+        e.debugAdvance(1.6)
+      }
+      e.debugAdvance(4)
+      e.setDestructible(true)
+      const deg = ids.map((id) => e.debugContacts(id)?.touching.length ?? -1)
+      const start = ids[deg.indexOf(Math.max(...deg))]
+      e.debugFireReset()
+      const lit = e.debugTorch(start)
+      return { n: e.debugSnapshot().bodies.length, lit }
+    })
+    const runs = []
+    for (let k = 0; k < 12; k++) {
+      runs.push(
+        await ev(() => {
+          const e = window.__playground
+          const samples = []
+          const t = { steps: 0, avg: 0, p95: 0, max: 0, over16: 0 }
+          for (let j = 0; j < 5; j++) {
+            const r = e.debugAdvanceTimed(1)
+            t.avg = (t.avg * t.steps + r.avg * r.steps) / (t.steps + r.steps)
+            t.steps += r.steps
+            t.p95 = Math.max(t.p95, r.p95)
+            t.max = Math.max(t.max, r.max)
+            t.over16 += r.over16
+            const s = e.debugSnapshot()
+            samples.push({ count: s.fire.particles.count, flames: s.fire.particles.flames, burning: s.fire.burning, bodies: s.bodies.length })
+          }
+          const s = e.debugSnapshot()
+          const ab = e.debugRenderAB(5) // frames with and without the particles, interleaved
+          return { ...t, samples, bodies: s.bodies.length, burning: s.fire.burning, particles: s.fire.particles.count, ab }
+        }),
+      )
+    }
+    const loop = await ev(() => {
+      const s = window.__playground.debugSnapshot()
+      const ids = s.fire.ignitions.map((g) => g.id)
+      return {
+        ignitions: ids.length,
+        twice: ids.length - new Set(ids).size,
+        debris: s.fire.ignitions.filter((g) => g.isDebris).length,
+        maxBurning: s.fire.maxBurning,
+        peak: s.fire.peakBodies,
+        refused: s.fire.refused,
+        crumbles: s.fire.crumbles.length,
+        embers: s.fire.crumbles.reduce((a, c) => a + c.embers.length, 0),
+        burning: s.fire.burning,
+        p: s.fire.particles,
+        smoke: s.fire.smoke.length,
+      }
+    })
+    const samples = runs.flatMap((r) => r.samples)
+    const steps = runs.reduce((a, r) => a + r.steps, 0)
+    const avgMs = runs.reduce((a, r) => a + r.avg * r.steps, 0) / steps
+    const p95 = Math.max(...runs.map((r) => r.p95))
+    const maxMs = Math.max(...runs.map((r) => r.max))
+    const over16 = runs.reduce((a, r) => a + r.over16, 0)
+    const outAt = runs.findIndex((r) => r.burning === 0)
+    const med = (a) => {
+      const s = [...a].sort((x, y) => x - y)
+      return s.length ? (s[(s.length - 1) >> 1] + s[s.length >> 1]) / 2 : 0
+    }
+    const lit = runs.filter((r) => r.ab.particles > 0)
+    const busy = runs.reduce((a, r) => (r.ab.particles > a.ab.particles ? r : a), runs[0])
+    const callsOk = runs.every((r) => r.ab.shown.calls - r.ab.hidden.calls === (r.ab.shown.drawn > 0 ? 1 : 0))
+    const cpuExtra = med(lit.map((r) => r.ab.shown.cpu - r.ab.hidden.cpu))
+    const frameShown = med(lit.map((r) => r.ab.shown.frame))
+    const frameHidden = med(lit.map((r) => r.ab.hidden.frame))
+    const frameRatio = med(lit.map((r) => r.ab.shown.frame / r.ab.hidden.frame))
+    const writeMed = med(lit.map((r) => r.ab.particleWrite.median))
+    const writeMax = Math.max(...runs.map((r) => r.ab.particleWrite.max))
+    check(
+      'fire fx 12: loop test with particles: nobody burns twice, ≤ 24 burning, fire goes out, ≤ 150 bodies, no debris ignitions',
+      pile.n === 40 && pile.lit === 'ignited' && loop.twice === 0 && loop.maxBurning <= 24 && loop.burning === 0 && outAt >= 0 && loop.peak <= 150 && Math.max(...samples.map((s) => s.bodies)) <= 150 && loop.debris === 0 && loop.refused === 0 && loop.ignitions >= 30,
+      `${loop.ignitions} burned (max ${loop.maxBurning} at once), out by ${(outAt + 1) * 5} s; ${loop.crumbles} crumbles → ${loop.embers} embers; peak ${loop.peak} bodies`,
+    )
+    check(
+      'fire fx 2 / 12: through the loop test the pool never exceeds 200 and every burning body keeps its 6 flames',
+      loop.p.peak <= 200 && samples.every((s) => s.count <= 200 && s.flames === 6 * s.burning) && loop.p.dropped.flame === 0 && loop.p.spawned.spark > 0 && loop.smoke > 0,
+      `peak ${loop.p.peak} particles; spawned ${loop.p.spawned.flame} flames / ${loop.p.spawned.spark} sparks / ${loop.p.spawned.smoke} smoke; dropped ${loop.p.dropped.spark} sparks, ${loop.p.dropped.smoke} smoke, ${loop.p.dropped.flame} flames; evicted ${loop.p.evicted.smoke} smoke, ${loop.p.evicted.spark} sparks`,
+    )
+    check(
+      'fire fx 12: the frame budget holds: physics step (particles included) p95 < 16.7 ms; the particles are one draw call costing < 1 ms of main thread a frame',
+      p95 < 1000 / 60 && over16 <= Math.ceil(steps * 0.01) && lit.length >= 3 && callsOk && cpuExtra < 1 && writeMed < 0.25,
+      `step avg ${avgMs.toFixed(2)} / p95 ${p95.toFixed(2)} / max ${maxMs.toFixed(2)} ms; +1 draw call; main thread +${cpuExtra.toFixed(2)} ms a frame (upload ${writeMed.toFixed(2)}, max ${writeMax.toFixed(2)} ms)`,
+    )
+    check(
+      'fire fx 12: drawing the particles adds under a third to a whole frame, even on the CPU rasteriser',
+      frameRatio < 1.35,
+      `median frame ${frameShown.toFixed(1)} ms with particles vs ${frameHidden.toFixed(1)} ms without (SwiftShader, ${busy.ab.particles} particles at the busiest)`,
+    )
+    console.log(
+      `BENCH fire particles: ${loop.ignitions} burned, peak ${loop.peak} bodies, peak ${loop.p.peak} particles — step avg ${avgMs.toFixed(2)} ms · p95 ${p95.toFixed(2)} ms · max ${maxMs.toFixed(2)} ms; ` +
+        `frame: +1 draw call, main thread +${cpuExtra.toFixed(2)} ms, SwiftShader ${frameShown.toFixed(1)} vs ${frameHidden.toFixed(1)} ms (×${frameRatio.toFixed(2)})`,
+    )
+
+    await ev(() => {
+      const e = window.__playground
+      e.setDestructible(true)
+      e.clearAll()
+    })
+    await sleep(400)
+  }
+
   // ---- Pass 4A-1 layout: material chip and picker at 360×740 and 740×360 ----
   for (const vp of [
     { name: '360x740 portrait', width: 360, height: 740 },
@@ -3362,6 +3966,27 @@ let crashState = null
     const lit = await p5.evaluate((id) => window.__playground.debugSnapshot().bodies.find((x) => x.id === id)?.burning, id)
     await p5.screenshot({ path: path.join(OUT, `50-torch-armed-${vp.width}x${vp.height}.png`) })
     check(`fire 20 layout: a tap with the Torch lights wood at ${vp.name}`, lit === true && p5Errors.length === 0, p5Errors.join(' | '))
+    // Pass 4A-2b (fire fx 14): the flames at this size, with the HUD and deck untouched.
+    await sleep(600)
+    const fx14 = await p5.evaluate(() => {
+      const s = window.__playground.debugSnapshot()
+      const hud = document.querySelector('header .hud-panel').getBoundingClientRect()
+      const deck = document.querySelector('button[aria-label="Tools drawer"]').closest('.hud-panel').getBoundingClientRect()
+      return {
+        burning: s.fire.burning,
+        flames: s.fire.particles.flames,
+        drawn: s.fire.particles.drawn,
+        hud: hud.top >= 0 && hud.bottom < deck.top,
+        deck: deck.bottom <= window.innerHeight + 0.5 && deck.left >= -0.5 && deck.right <= window.innerWidth + 0.5,
+        overflow: document.documentElement.scrollWidth > window.innerWidth || document.documentElement.scrollHeight > window.innerHeight,
+      }
+    })
+    await p5.screenshot({ path: path.join(OUT, `51-fire-particles-${vp.width}x${vp.height}.png`) })
+    check(
+      `fire fx 14 layout: flames drawn on the lit block, HUD and deck in place, no overflow at ${vp.name}`,
+      fx14.burning === 1 && fx14.flames === 6 && fx14.drawn >= 1 && fx14.hud && fx14.deck && !fx14.overflow && p5Errors.length === 0,
+      JSON.stringify(fx14),
+    )
     await ctx5.close()
   }
 

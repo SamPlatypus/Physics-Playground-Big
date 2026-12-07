@@ -26,6 +26,14 @@ const MIN_COLLISION_GAP = 0.028 // s between collision voices
 const MIN_SLICE_GAP = 0.04
 const MIN_SHATTER_GAP = 0.04 // two fractures in one physics step → one burst
 const MIN_MELT_GAP = 0.25 // several ice blocks shrinking on one heat tick → one hiss
+const MIN_FIZZ_GAP = 0.08
+/** Ignition whooshes allowed in any one second (a fast spread lights many bodies at once). */
+export const WHOOSH_PER_SECOND = 4
+/** Crackle loop gain per √(burning bodies): about 0.34 with 24 fires. */
+export const CRACKLE_GAIN = 0.07
+const CRACKLE_FADE_IN = 0.3
+/** Fade-out when the last fire goes out, and on Freeze. */
+export const CRACKLE_FADE_OUT = 0.5
 
 type VoiceKind =
   | 'collision'
@@ -38,6 +46,8 @@ type VoiceKind =
   | 'victory'
   | 'defeat'
   | 'melt'
+  | 'whoosh'
+  | 'fizz'
 
 interface Voice {
   id: number
@@ -56,6 +66,14 @@ interface Drone {
   sources: AudioScheduledSourceNode[]
 }
 
+/** The fire crackle: one loop for every fire, louder with more of them. */
+interface Crackle {
+  gain: GainNode
+  nodes: AudioNode[]
+  sources: AudioScheduledSourceNode[]
+  target: number
+}
+
 export interface AudioStats {
   voicesStarted: number
   voicesStolen: number
@@ -66,7 +84,7 @@ export interface AudioStats {
 }
 
 export interface AudioEvent {
-  kind: VoiceKind | 'drone' | 'drone-stop' | 'freeze' | 'mute'
+  kind: VoiceKind | 'drone' | 'drone-stop' | 'crackle' | 'crackle-stop' | 'freeze' | 'mute'
   /** Main parameter of the event (intensity, size, hop, …). */
   value: number
   /** Whether a sound was actually produced (false when muted, frozen, stubbed or suspended). */
@@ -97,6 +115,14 @@ export class AudioManager {
   private lastSliceAt = -Infinity
   private lastShatterAt = -Infinity
   private lastMeltAt = -Infinity
+  private lastFizzAt = -Infinity
+  /** Sparse crackle pops (2.5 s), made on first use and looped. */
+  private crackleBuf: AudioBuffer | null = null
+  private crackle: Crackle | null = null
+  /** A crackle fading out (kept only to report its level). */
+  private crackleTail: Crackle | null = null
+  /** Bodies burning now, as the engine last reported. */
+  private burning = 0
   private frozen = false
   private _muted: boolean
   private _stub = false
@@ -169,7 +195,9 @@ export class AudioManager {
         this.compressor = compressor
         this.noise = noise
         ctx.addEventListener('statechange', () => {
-          if (ctx.state === 'running') this.syncDrone()
+          if (ctx.state !== 'running') return
+          this.syncDrone()
+          this.syncCrackle()
         })
       } catch {
         this._stub = true
@@ -190,14 +218,19 @@ export class AudioManager {
       this.master.gain.setValueAtTime(0, now)
       this.silenceVoices()
       this.stopDrone(true)
+      this.stopCrackle(0)
     } else {
       this.master.gain.setValueAtTime(0, now)
       this.master.gain.linearRampToValueAtTime(MASTER_LEVEL, now + 0.08)
       this.syncDrone()
+      this.syncCrackle()
     }
   }
 
-  /** Physics freeze: cut collision / singularity voices immediately; restart the drone on thaw. */
+  /**
+   * Physics freeze: cut collision / singularity voices immediately and fade the fire
+   * crackle out; restart the drone and fade the crackle back in on thaw.
+   */
   freeze(frozen: boolean): void {
     this.frozen = frozen
     this.record({ kind: 'freeze', value: frozen ? 1 : 0, voiced: false })
@@ -207,6 +240,7 @@ export class AudioManager {
     } else {
       this.syncDrone()
     }
+    this.syncCrackle()
   }
 
   // -------------------------------------------------------------------------
@@ -363,6 +397,114 @@ export class AudioManager {
     bp.connect(v.gain)
     v.nodes.push(bp)
     this.source(v, this.noiseSource(bp), t, t + 0.37)
+  }
+
+  /**
+   * Something caught fire: a breathy whoosh (band-passed noise swept up, over a soft
+   * low thump of air). A fast spread can light many bodies in one tick, so at most
+   * WHOOSH_PER_SECOND whooshes play in any one second; the rest are skipped.
+   */
+  ignite(): void {
+    const ctx = this.ctx
+    const now = ctx?.currentTime ?? performance.now() / 1000
+    const times = this.whooshTimes
+    if (times.length >= WHOOSH_PER_SECOND && now - times[times.length - WHOOSH_PER_SECOND] < 1) {
+      this.fireCues.whooshLimited++
+      return
+    }
+    times.push(now)
+    if (times.length > 64) times.shift()
+    this.fireCues.whoosh++
+    const v = this.voice('whoosh')
+    this.record({ kind: 'whoosh', value: 1, voiced: !!v, freq: 1600 })
+    if (!v || !ctx) return
+    this.fireCues.whooshVoiced++
+    const t = ctx.currentTime
+    v.gain.gain.setValueAtTime(0.0008, t)
+    v.gain.gain.exponentialRampToValueAtTime(0.42, t + 0.07)
+    v.gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.5)
+    const bp = ctx.createBiquadFilter()
+    bp.type = 'bandpass'
+    bp.Q.value = 1.1
+    bp.frequency.setValueAtTime(320, t)
+    bp.frequency.exponentialRampToValueAtTime(1600, t + 0.12)
+    bp.frequency.exponentialRampToValueAtTime(600, t + 0.48)
+    bp.connect(v.gain)
+    v.nodes.push(bp)
+    this.source(v, this.noiseSource(bp), t, t + 0.5)
+    const og = ctx.createGain()
+    og.gain.setValueAtTime(0.5, t)
+    og.gain.exponentialRampToValueAtTime(0.0008, t + 0.28)
+    og.connect(v.gain)
+    v.nodes.push(og)
+    const osc = ctx.createOscillator()
+    osc.type = 'sine'
+    osc.frequency.setValueAtTime(140, t)
+    osc.frequency.exponentialRampToValueAtTime(70, t + 0.25)
+    osc.connect(og)
+    this.source(v, osc, t, t + 0.3)
+  }
+
+  /** A Torch tap at the 24-fire cap: a short sputtering fizz (high noise chopped at ~34 Hz). Nothing ignites. */
+  fizz(): void {
+    const ctx = this.ctx
+    const now = ctx?.currentTime ?? performance.now() / 1000
+    if (now - this.lastFizzAt < MIN_FIZZ_GAP) return
+    this.lastFizzAt = now
+    this.fireCues.fizz++
+    const v = this.voice('fizz')
+    this.record({ kind: 'fizz', value: 1, voiced: !!v, freq: 2600 })
+    if (!v || !ctx) return
+    this.fireCues.fizzVoiced++
+    const t = ctx.currentTime
+    v.gain.gain.setValueAtTime(0.0008, t)
+    v.gain.gain.exponentialRampToValueAtTime(0.3, t + 0.015)
+    v.gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.3)
+    const hp = ctx.createBiquadFilter()
+    hp.type = 'highpass'
+    hp.frequency.value = 2600
+    const chop = ctx.createGain()
+    chop.gain.value = 0.6
+    hp.connect(chop)
+    chop.connect(v.gain)
+    const depth = ctx.createGain()
+    depth.gain.value = 0.4
+    depth.connect(chop.gain)
+    v.nodes.push(hp, chop, depth)
+    this.source(v, this.noiseSource(hp), t, t + 0.3)
+    const lfo = ctx.createOscillator()
+    lfo.type = 'square'
+    lfo.frequency.value = 34
+    lfo.connect(depth)
+    this.source(v, lfo, t, t + 0.3)
+  }
+
+  /**
+   * How many bodies are burning (the engine reports it on every change and fire tick).
+   * The crackle loop's gain follows CRACKLE_GAIN·√n: it fades in with the first fire,
+   * tracks the count, and fades out over CRACKLE_FADE_OUT when the last goes out.
+   */
+  fire(burning: number): void {
+    this.burning = Math.max(0, Math.floor(burning))
+    this.syncCrackle()
+  }
+
+  /** Clear All / Puzzle entry / scene load: every fire is out and the crackle stops. */
+  stopFire(): void {
+    this.burning = 0
+    this.stopCrackle(0.08)
+  }
+
+  /** Fire audio state (diagnostics and tests): the crackle's wanted and live gain. */
+  get fireState() {
+    const c = this.crackle ?? this.crackleTail
+    return {
+      burning: this.burning,
+      active: this.crackle !== null,
+      fading: this.crackle === null && this.crackleTail !== null,
+      target: this.crackle?.target ?? 0,
+      level: c ? c.gain.gain.value : 0,
+    }
   }
 
   /** Nitro: sub-bass boom + filtered noise burst. Each chain hop is pitched a little higher. */
@@ -544,6 +686,14 @@ export class AudioManager {
   readonly resultCues = { victory: 0, defeat: 0 }
   /** Melt hisses that got past the rate limit (diagnostics). */
   meltCues = 0
+  /**
+   * Fire cues (diagnostics; the event log is short). whoosh / fizz count cues that got
+   * past their rate limits, *Voiced the ones that made a sound (not muted or frozen),
+   * whooshLimited the whooshes skipped by the 4-a-second limit.
+   */
+  readonly fireCues = { whoosh: 0, whooshVoiced: 0, whooshLimited: 0, fizz: 0, fizzVoiced: 0, crackleStarts: 0, crackleStops: 0 }
+  /** When the most recent whooshes played (s, audio clock): the 4-a-second window. */
+  readonly whooshTimes: number[] = []
 
   private record(e: AudioEvent): void {
     this.log.push(e)
@@ -632,6 +782,132 @@ export class AudioManager {
 
   private silenceVoices(): void {
     for (const v of [...this.voices]) this.kill(v, 0)
+  }
+
+  private syncCrackle(): void {
+    const n = this.frozen || this._muted ? 0 : this.burning
+    if (n <= 0) {
+      if (this.crackle) this.stopCrackle(this._muted ? 0 : CRACKLE_FADE_OUT)
+      return
+    }
+    if (!this.canPlay()) return
+    const target = CRACKLE_GAIN * Math.sqrt(n)
+    const c = this.crackle
+    if (!c) {
+      this.startCrackle(target)
+      return
+    }
+    if (c.target === target) return
+    c.target = target
+    const g = c.gain.gain
+    const now = this.ctx!.currentTime
+    g.cancelScheduledValues(now)
+    g.setValueAtTime(g.value, now)
+    g.linearRampToValueAtTime(target, now + 0.25)
+  }
+
+  /** Sparse random pops (wood snapping), 2.5 s long, made once and looped. */
+  private cracklePops(): AudioBuffer {
+    if (this.crackleBuf) return this.crackleBuf
+    const ctx = this.ctx!
+    const sr = ctx.sampleRate
+    const len = Math.floor(sr * 2.5)
+    const buf = ctx.createBuffer(1, len, sr)
+    const d = buf.getChannelData(0)
+    let i = 0
+    while (i < len) {
+      i += Math.floor(sr * (0.008 + Math.random() * 0.07))
+      const amp = 0.08 + 0.9 * Math.pow(Math.random(), 2.2)
+      const dur = Math.floor(sr * (0.0015 + Math.random() * 0.006))
+      for (let k = 0; k < dur && i + k < len; k++) d[i + k] += (Math.random() * 2 - 1) * amp * Math.exp((-6 * k) / dur)
+    }
+    this.crackleBuf = buf
+    return buf
+  }
+
+  private startCrackle(target: number): void {
+    const ctx = this.ctx!
+    const t = ctx.currentTime
+    const gain = ctx.createGain()
+    gain.gain.setValueAtTime(0, t)
+    gain.gain.linearRampToValueAtTime(target, t + CRACKLE_FADE_IN)
+    gain.connect(this.master!)
+    const c: Crackle = { gain, nodes: [gain], sources: [], target }
+    const add = <T extends AudioScheduledSourceNode>(node: T): T => {
+      c.sources.push(node)
+      this.stats.nodesCreated++
+      node.onended = () => {
+        node.disconnect()
+        this.stats.nodesDisconnected++
+      }
+      node.start(t)
+      return node
+    }
+    // Pops through a highpass: the crackle itself.
+    const hp = ctx.createBiquadFilter()
+    hp.type = 'highpass'
+    hp.frequency.value = 700
+    hp.connect(gain)
+    c.nodes.push(hp)
+    const pops = ctx.createBufferSource()
+    pops.buffer = this.cracklePops()
+    pops.loop = true
+    pops.playbackRate.value = 0.9 + Math.random() * 0.2
+    pops.connect(hp)
+    add(pops)
+    // A soft low roar under it, flickering slowly.
+    const lp = ctx.createBiquadFilter()
+    lp.type = 'lowpass'
+    lp.frequency.value = 420
+    lp.Q.value = 0.6
+    const roar = ctx.createGain()
+    roar.gain.value = 0.28
+    lp.connect(roar)
+    roar.connect(gain)
+    const depth = ctx.createGain()
+    depth.gain.value = 0.12
+    depth.connect(roar.gain)
+    c.nodes.push(lp, roar, depth)
+    add(this.noiseSource(lp, true))
+    const lfo = ctx.createOscillator()
+    lfo.frequency.value = 0.7
+    lfo.connect(depth)
+    add(lfo)
+    this.crackle = c
+    this.fireCues.crackleStarts++
+    this.record({ kind: 'crackle', value: this.burning, voiced: true })
+  }
+
+  /** Fade the crackle out over `fade` seconds (0 = cut) and tear it down. */
+  private stopCrackle(fade: number): void {
+    const c = this.crackle
+    if (!c) return
+    this.crackle = null
+    this.fireCues.crackleStops++
+    this.record({ kind: 'crackle-stop', value: fade, voiced: false })
+    const ctx = this.ctx
+    if (!ctx) return
+    const now = ctx.currentTime
+    const g = c.gain.gain
+    g.cancelScheduledValues(now)
+    if (fade <= 0) g.setValueAtTime(0, now)
+    else {
+      g.setValueAtTime(g.value, now)
+      g.linearRampToValueAtTime(0, now + fade)
+    }
+    this.crackleTail = c
+    const stopAt = now + Math.max(0.02, fade)
+    for (const s of c.sources) {
+      try {
+        s.stop(stopAt + 0.02)
+      } catch {
+        /* already stopped */
+      }
+    }
+    window.setTimeout(() => {
+      for (const n of c.nodes) n.disconnect()
+      if (this.crackleTail === c) this.crackleTail = null
+    }, (stopAt - now) * 1000 + 120)
   }
 
   private syncDrone(): void {

@@ -33,16 +33,16 @@ To try it on an Android phone, open the dev server's network URL in Chrome. For 
 | **Singularities** | Pick **Black hole** or **Repulsor** in the Forces drawer, then tap the arena to place it. Drag its core to move it; tap the core to dismiss it. Only one can exist at a time. |
 | **Nitro** | Hazard-striped blocks with a pulsing reactor core. They detonate on a hard impact, a laser cut, or another blast's shockwave. Neighbours go off as a rolling chain reaction. |
 | **Drawers** | One slide-up sheet with three tabs:<br>• *Forces*: gravity presets (−9.81, −1.62, −3.71, 0, +9.81 m/s²), the singularity picker, **Tremor** and **Destructible**.<br>• *Environment*: the four colour themes, plus restitution (dead thud → superball) and friction (ice glide → high grip) sliders.<br>• *Tools*: the **Torch**, **Snapshot**, three save slots, Haptics and Reset view.<br>Changes apply live. While the sheet is open, the 3D view slides and zooms into the area left visible, and picking still lines up. |
-| **Sound** | Procedural Web Audio, with no sample files:<br>• collisions: pentatonic tones, where heavy hits are low thuds and light hits are crisp ticks<br>• shatter: a crystalline burst<br>• slice: a whoosh plus a knife hiss<br>• Nitro: a sub-bass boom that rises in pitch along a chain<br>• singularities: a black-hole rumble and a pulsing repulsor hum<br>• tremor: an escalating rumble<br>• a shutter click for snapshots<br>The Mute state is remembered. |
+| **Sound** | Procedural Web Audio, with no sample files:<br>• collisions: pentatonic tones, where heavy hits are low thuds and light hits are crisp ticks<br>• shatter: a crystalline burst<br>• slice: a whoosh plus a knife hiss<br>• Nitro: a sub-bass boom that rises in pitch along a chain<br>• singularities: a black-hole rumble and a pulsing repulsor hum<br>• tremor: an escalating rumble<br>• a shutter click for snapshots<br>• fire: a crackle loop that grows with the number of fires, a whoosh on each ignition (at most 4 a second), and a fizz when the Torch meets the 24-fire cap<br>The Mute state is remembered. |
 | **Tremor** | Shake the phone hard (more than 18 m/s² of linear acceleration) or press **Tremor**. Every body is woken, then horizontal gravity oscillates (`g_x = sin(2π·3.4·t)·6 m/s²`) for 1.2 s with small vertical bounces and a settling decay. It comes with a rumble and a `[40,60,40,80,50]` vibration pattern. |
 | **Themes** | **Industrial** (default): charcoal, hazard yellow, safety orange, concrete. **Neon Synth**: dark violet, hot pink, cyan, lime. **Pastel Clay**: terracotta, sage, peach, sky blue. **Blueprint**: navy, white grid, wireframe shades. A theme retints the arena, lights and UI accent, and recolours every live body. |
 | **Materials** | The material chip opens a sheet with four cards: **Standard** (the classic shapes), **Wood** (light and grippy; it burns), **Ice** (slippery and slightly see-through; melts when hot) and **Metal** (heavy and dead; glows when hot). The choice applies to every new body, Nitro included, and is remembered. Each material keeps its own tint, roughness and metalness in all four themes. |
 | **Heat** | Temperature runs from 0 (ambient) to 1. Heat flows between bodies in real contact and fades slowly back to ambient. Metal conducts five times faster than the other materials. Above 0.3 metal glows, from cherry red to yellow-orange. Above 0.4 ice gets a water sheen and melts: it shrinks by 15% five times, with a short hiss each time, and then dissolves. Heat comes from the Torch and from fire. |
-| **Fire** | Sandbox only. A Torch tap lights intact wood that has never burned. A burning block is held at T = 1 for 6 s, glowing orange and darkening, then it has burned for good. With **Destructible** on it crumbles into embers; with it off it chars in place, dark and cooling. Fire spreads only through contact: wood that touches a burning block, metal above 0.7 or an ember above 0.4 for 1 s catches. At most 24 blocks burn at once; a block that is ready while the fire is at the cap catches as soon as a slot frees. Embers are debris that glow with their heat, cool fast (0.3/s), conduct like anything else and fade like any debris. Nothing that is debris ever catches fire. Slicing a burning block gives two burning halves that finish its burn. |
-| **Freeze** | Stops `world.step()` while rendering continues: orbit, pinch and two-finger pan around the paused moment. Heat, melting and fire pause too, and the Torch can't be used. Sounds and the singularity drone cut out immediately. |
+| **Fire** | Sandbox only. A Torch tap lights intact wood that has never burned. A burning block is held at T = 1 for 6 s, glowing orange and darkening, then it has burned for good. With **Destructible** on it crumbles into embers; with it off it chars in place, dark and cooling. Fire spreads only through contact: wood that touches a burning block, metal above 0.7 or an ember above 0.4 for 1 s catches. At most 24 blocks burn at once; a block that is ready while the fire is at the cap catches as soon as a slot frees. Embers are debris that glow with their heat, cool fast (0.3/s), conduct like anything else and fade like any debris. Nothing that is debris ever catches fire. Slicing a burning block gives two burning halves that finish its burn. Burning blocks carry flames, glowing embers throw sparks, and smoke puffs up when an ember burns out; a crackle grows with the number of fires and each new fire whooshes. |
+| **Freeze** | Stops `world.step()` while rendering continues: orbit, pinch and two-finger pan around the paused moment. Heat, melting, fire and the fire particles pause too, and the Torch can't be used. Sounds and the singularity drone cut out immediately; the fire crackle fades out and comes back on unfreeze. |
 | **Save / load** | Three `localStorage` slots. Debris is never saved; sliced halves keep their cut shape. Each body's material is saved, and so is whether wood has burned (a block burning at save time saves as charred), but temperature, pins and melt progress are not: a loaded scene comes back cold, with no fire. Saves from before materials load as Standard. A loaded scene comes back frozen with zero velocity, and bodies that were at rest come back asleep. |
 | **Snapshot** | Renders a clean full-frame image, encodes it as PNG, and opens a preview with **Download** (and **Share** where the browser supports sharing files). |
-| **Haptics** | `navigator.vibrate`: 10 ms spawn tick; 15 ms grab and slice taps; 30 ms fling; 25 ms slingshot launch; 40 ms puzzle victory; 20 ms collision rumble (at most once every 120 ms); `[40, 30, 80]` per explosion (at most once every 200 ms); the tremor pattern. It no-ops where unsupported and can be toggled in Tools. |
+| **Haptics** | `navigator.vibrate`: 10 ms spawn tick; 15 ms grab and slice taps; 30 ms fling; 25 ms slingshot launch; 40 ms puzzle victory; 20 ms collision rumble (at most once every 120 ms); `[40, 30, 80]` per explosion (at most once every 200 ms); 15 ms when something catches fire (at most once every 500 ms); the tremor pattern. It no-ops where unsupported and can be toggled in Tools. |
 | **Offline** | A Workbox service worker precaches everything (about 5 MB, mostly Rapier's inlined WASM). Updates prompt instead of auto-reloading, so a running simulation is never wiped. |
 | **Puzzle mode** | Three levels, each a fixed pedestal with blocks that start asleep and can't break until the first shot, a red target block marked by a bobbing chevron, and a heavy ball (4 kg) in a slingshot:<br>• **L1 Topple**: a 4-block tower; knock the red top block off.<br>• **L2 Shielded**: the target sits at the back, behind a low wall. Lob the ball over it.<br>• **L3 Chain**: a heavy stack guards the target. Hit the Nitro block beside it, or hit the stack hard.<br>Touch the ball and drag back: it moves on a fixed aim plane through the launch point, the rubber bands stretch, camera orbit is off, and a dashed arc previews the flight. A longer pull is both stronger and steeper (25° → 70°), and sideways aims the shot. Let go to fire, with a twang and a 25 ms buzz. You get one shot (**1/1 → 0/1**); further drags just orbit the camera.<br>**Victory** comes the moment the target drops below the pedestal top; **Defeat** once everything has settled. A compact card offers **Retry**, **Next** and **Levels**, and the camera can still orbit behind it. **Reset** rebuilds the level and reloads the shot. Spawning, slicing, singularities, Tremor, Freeze, Clear All, Save/Load, the Torch and fire are off; theme, Mute, Snapshot and camera orbit still work. |
 | **Persistence** | Gravity, sliders, touch tool, theme, material, Mute, and the Destructible and Haptics toggles are remembered in `localStorage`, alongside the save slots. Puzzle progress (cleared levels and the last level played) has its own key, `pp.puzzle.progress`, separate from the save slots. If storage is unavailable the app still works, with in-memory settings. |
@@ -190,7 +190,7 @@ A body's material then scales its shape's density, friction and bounce (see the 
 
 ## Pass 4A-2a: Fire
 
-Fire is the first heat source in the normal UI. This pass is the logic and the looks; particles, fire audio, haptics and burning slices come in 4A-2b.
+Fire is the first heat source in the normal UI. This pass is the logic and the looks; particles, fire audio, the ignition haptic and burning slices came in 4A-2b (next section).
 
 - **The core rule.** A body can burn only if it is Wood, is not debris and has never burned (`canIgnite()` in `src/engine/fire.ts`). It is checked wherever an ignition happens: Torch, spread and the engine's own `ignite()`. Debris never ignites, ember or impact shard alike, and every body burns at most once.
 - **The rules are pure.** `fireTick()` in `src/engine/fire.ts` has no Three.js or Rapier imports, so it is unit tested directly. The engine runs it right after every heat tick (6 physics steps, 0.1 s of simulation time), so it shares the heat clock: paused while frozen and in Puzzle mode. Timers count ticks, not seconds, so they never drift. Each tick:
@@ -199,7 +199,7 @@ Fire is the first heat source in the normal UI. This pass is the logic and the l
   3. Each intact, never-burned wood body builds its exposure timer while it touches any source. Without a source the timer survives two ticks and resets on the third (0.3 s). At 10 ticks (1 s) the body is ready.
   4. Burn-outs are handled, then ready bodies ignite while fewer than 24 burn. The rest are deferred: their timers stay full and they are retried on the next tick, as long as they still touch a source.
 - **Burning.** Ignition pins the body at T = 1 through the 4A-1 `pinTemp` hook. It doesn't wake the body or anything it touches, so fire spreads through a sleeping stack while it sleeps. After 6 s the body is marked burned and then:
-  - *Destructible on:* it crumbles into embers through the normal shatter path (`fracture()`), which wakes its neighbours as any shatter does. The crumble is silent until fire audio arrives, but keeps the impact ring. A crumbling body keeps burning, and keeps its slot under the cap, until it breaks up a step or two later (at most 2 fractures per step). If the shatter cap leaves room for no fragments at all, the body is simply removed.
+  - *Destructible on:* it crumbles into embers through the normal shatter path (`fracture()`), which wakes its neighbours as any shatter does. The crumble makes no shatter burst (the fire crackle covers it), but keeps the impact ring. A crumbling body keeps burning, and keeps its slot under the cap, until it breaks up a step or two later (at most 2 fractures per step). If the shatter cap leaves room for no fragments at all, the body is simply removed, in a puff of smoke.
   - *Destructible off:* it chars in place. It goes dark, is unpinned, cools normally and makes no embers. Turning Destructible off while a body waits to crumble chars it instead.
 - **Shard type comes from the parent at the moment it breaks.** A burning parent makes embers, whether it burned out, was thrown into the floor or was caught in a Nitro blast. Any other parent makes impact shards: debris with the parent's look (charred wood keeps its char), never flammable, conducting and cooling normally.
 - **Embers.** An ember is debris with `isEmber`. It is born at T = 1, charred, with a red glow of 0.6 × T. It conducts like any body, so embers melt ice and heat metal, and it is an ignition source while T > 0.4. Embers cool at 0.3/s, where everything else cools at 0.05/s (`heatTick()` now takes a per-body cooling rate), and they end through the normal debris lifecycle: 2 s slow, 4 s at rest, or 12 s at most. One ember cooling freely on a cold block is still at about 0.48 when the block catches, 1 s later.
@@ -234,6 +234,38 @@ Notes from building it:
 - **Ice needs more than one ember.** A single ember can't hold ice above the 0.4 melt threshold: it peaks around 0.33. Several embers on the ice melt it.
 - **Hot metal debris lights wood.** Metal shards above 0.7 count as ignition sources, like any metal.
 
+## Pass 4A-2b: Fire particles, sound and haptics
+
+This pass adds what fire looks, sounds and feels like, and makes slices of burning wood carry the burn on (see **Slices** above). No 4A-2a fire rule changed apart from the slice rule. The core rule still holds: a body can burn only if it is Wood, not debris and has never burned.
+
+- **One particle pool** (`src/engine/fireFx.ts`). 200 particles at most, allocated once and drawn as one `InstancedMesh` of camera-facing quads: one draw call. There are three kinds, in priority order:
+  1. *Flames.* Each burning body keeps 6, so at most 24 × 6 = 144. They follow the body's interpolated position and rise from its upper half, shrinking and cooling from pale yellow to orange to deep red. A new fire's flames grow in over about 0.3 s. When a body stops burning, its flames finish the current rise where they are, within 0.3 s.
+  2. *Sparks.* Each ember throws about 2.5 a second while its T is above 0.4. They fly up, slow down, fall back and fade in 0.5–0.9 s.
+  3. *Smoke.* A puff of 4 when an ember expires, and of 8 when a burning body crumbles with no room for embers (a zero-fragment crumble). Each puff rises, swells and fades over 1.3–2 s.
+- **The cap.** When the pool is full, a new smoke puff is dropped. A new spark replaces the oldest smoke, or is dropped if there is none. A new flame replaces the oldest smoke, then the oldest spark, then (only in a burst of fires starting and ending at once) the oldest finishing flame. 144 live flames always fit, so no flame is ever dropped. The pool counts what it spawned, dropped and replaced per kind.
+- **Simulation time.** The pool advances once per physics step, right after the fire tick, so Freeze pauses every particle in place. Forced stepping while frozen doesn't move them either. They are written to the GPU on every render, including the photo render, so snapshots show them.
+- **Fixed warm colours.** The colours are written straight to the canvas, the same in every theme. All three kinds share one premultiplied blend: flames and sparks are mostly additive glow with a little cover, so they still read on the light Pastel Clay floor, and smoke is normally blended.
+- **Clean slates.** Clear All, entering Puzzle mode and loading a scene clear every particle and stop the crackle. In Puzzle mode there is no fire, so there are no particles.
+- **Fire audio** (`src/engine/audio.ts`), through the same master gain and compressor as every other sound:
+  - *Crackle.* One loop for all the fires: sparse random pops through a highpass, over a soft, slowly flickering low roar. Its gain is 0.07 × √(burning count), so 0.07 for one fire, 0.14 for four and 0.34 for 24. It fades in over 0.3 s with the first fire, follows the count (a 0.25 s ramp), and fades out over 0.5 s when the last fire goes out. Freeze fades it out the same way and unfreezing fades it back in. Clear All and Puzzle entry stop it within 0.1 s. The engine reports the burning count on every physics step.
+  - *Whoosh* on every ignition (Torch or spread): band-passed noise swept up, over a soft low thump. At most 4 play in any one second, so a fast spread doesn't flood the mix; the rest are skipped and counted. A slice carrying a burn on is not an ignition, so it makes no whoosh.
+  - *Fizz* when a Torch tap on wood meets the 24-fire cap: high noise chopped at about 34 Hz for 0.3 s. Nothing ignites.
+  - *Mute* cuts the crackle at once and silences whooshes and fizzes. Their cues are still counted, but none is voiced. Unmuting brings the crackle back at the current level.
+  - Dedicated counters, separate from the short rolling event log: `fireCues` counts whooshes (played, voiced, skipped by the limit), fizzes (played, voiced) and crackle starts and stops. `whooshTimes` holds the recent whoosh times, and `fireState` the crackle's wanted and live gain.
+- **Haptics.** A 15 ms buzz on each ignition (Torch or spread), at most one per 500 ms. A fast spread lighting a dozen blocks gives one buzz per wave. The cap fizz never buzzes. `haptics.igniteCues` counts requests and buzzes.
+- **Debug hooks (dev builds).** On `window.__playground`:
+  - `debugSnapshot().fire.particles` holds the live count per kind, the peak, the spawned, dropped and replaced counters, what was last drawn, and the particle clock.
+  - `debugSnapshot().fire.smoke` logs every smoke burst (cause `ember` or `crumble`), and `debugSnapshot().fire.igniteBuzz` holds the haptic counters.
+  - `debugFireFx({ hidden, fill, n, at })` hides or shows the particles, or fills the pool with smoke or sparks.
+  - `debugRenderAB(pairs)` times interleaved frames with and without the particles.
+  - On `window.__audio`: `fireCues`, `whooshTimes` and `fireState`.
+
+Notes from building it:
+
+- **Self-healing flames.** Flames aren't handed out by the ignite and burn-out paths. Each step, every burning body is topped up to 6 and flames whose body stopped burning are let go. So a body that leaves by any path (crumble, char, slice, recycling, Clear) never leaves flames behind.
+- **Measure the frame, not the submission.** `gl.finish()` returns at once in Chrome, so frame timings read 0.6 ms on SwiftShader. A 1-pixel `readPixels` waits for the frame to finish, which gives 26–70 ms on the CPU rasteriser. Interleaving with and without particles, after a warm-up frame, keeps the comparison steady.
+- **Photo comparisons need settled bodies.** Fresh bodies pop in over 0.22 s of real time, frozen or not, so two snapshots taken right after a spawn differ even with identical physics. The photo test waits for the pop-in first.
+
 ## Performance
 
 Physics cost was measured by stepping the real engine with rendering paused, on a 2.1 GHz Xeon. A mid-range phone is roughly 2–4× slower; a 60 fps frame is 16.7 ms.
@@ -247,8 +279,11 @@ Physics cost was measured by stepping the real engine with rendering paused, on 
 | 8-block Nitro chain through 100 breakables | 1.1 / 1.8 / 2.9 ms |
 | One heat tick: 150 bodies, all hot, 160–190 touching pairs | 0.04–0.07 / 0.1–0.2 / 0.3 ms |
 | A 40-block wood pile burning out (about 35 blocks burn, up to ~130 bodies with embers), 60 s | 0.15–0.25 / 1.3–2.3 / 2.5–4.5 ms |
+| The same pile with fire particles (the pool at its 200 cap) | 0.21–0.24 / 3.1–3.3 / 3.5–5.4 ms |
 
 A heat tick runs once every 6 physics steps, so it adds well under 0.01 ms per step on average. Walking Rapier's contact manifolds directly cost about 0.35 ms per tick, with garbage-collection spikes from the WASM wrappers; the event-driven contact sets replaced that.
+
+Fire particles are a single draw call. With the pool full during the pile test, they add about 0.2 ms of main-thread time per frame; the buffer upload is 0.1 ms or less. On the CPU rasteriser of the headless test browser, a whole frame took 26.8 ms with them against 25.4 ms without (×1.07). That only bounds the cost: on a phone's GPU, 200 small blended quads are a tiny fraction of a frame.
 
 Other measures:
 
@@ -267,8 +302,10 @@ src/
     forms.ts              every body form: render geometry, collider, volume, bounds, instance scale
     breakage.ts           pure geometry: fracture layouts and slice bisection
     effects.ts            pooled impact rings, explosions, laser overlay, singularity visuals
+    fireFx.ts             fire particles: one pool of 200 flames / sparks / smoke, one draw call
     nitro.ts              canvas-drawn hazard texture + pulsing emissive core
-    audio.ts              procedural Web Audio: voices, LRU polyphony, compressor, drones, stub mode
+    audio.ts              procedural Web Audio: voices, LRU polyphony, compressor, drones, fire
+                          crackle / whoosh / fizz, stub mode
     themes.ts             the four colour themes and the spawn colour cycle
     elements.ts           materials (Standard / Wood / Ice / Metal): physics scales and per-theme looks
     heat.ts               pure heat model: conduction tick, cooling, metal glow curve, ice melt steps
@@ -278,7 +315,8 @@ src/
     levels.ts             the three puzzle levels as data
     constants.ts          arena, caps, thresholds and tuning for every system
     materials.ts          shader patches: neon shapes, grid floor, fresnel glass
-    haptics.ts            navigator.vibrate wrapper: ticks, rate-limited rumble, throttled blasts
+    haptics.ts            navigator.vibrate wrapper: ticks, rate-limited rumble, throttled blasts,
+                          debounced ignition buzz
     palette.ts            golden-angle neon colour assignment
   puzzleProgress.ts       cleared levels and the last level played, in localStorage
   components/             Hud, PuzzleHud, ControlDeck (with the Sandbox / Puzzle switch and the
@@ -326,7 +364,7 @@ The 12 fire unit tests cover:
 
 `npm run test:touch` drives the dev server in an emulated Pixel 7 using real touch events over the Chrome DevTools Protocol. Start `npm run dev` first. It needs Playwright with Chromium available to Node (`npm i -D playwright && npx playwright install chromium` if you don't have it).
 
-The script checks 275 behaviours.
+The script checks 301 behaviours.
 
 **Phase 1**
 
@@ -489,6 +527,33 @@ Like the heat checks, these step the engine with `debugAdvance()` inside a singl
   - The Torch hint fits between the HUD and the deck.
   - A real tap lights wood.
   - Screenshots are saved as `49-torch-drawer-<W>x<H>.png` and `50-torch-armed-<W>x<H>.png`.
+
+**Pass 4A-2b: Fire particles, sound and haptics**
+
+Test 1 (sliced burning wood) is listed with the 4A-2a slice checks above. Particle checks step the engine inside one page call. Audio and haptic checks run in real time, because the crackle fades and the rate limits are on the audio and wall clocks. Cues are read from the dedicated counters, never from the rolling audio log.
+
+- **2. The 200 cap:** 300 spark requests leave 200 live and 100 dropped; through the loop test (12) the pool never holds more than 200.
+- **3. Priority at the cap:** the pool is filled with 120 smoke and 80 sparks.
+  - More smoke is dropped, and 10 more sparks replace 10 smoke.
+  - Lighting 24 blocks then gives all 144 flames, by replacing the remaining 110 smoke and then 34 sparks.
+  - With only flames and sparks left, new sparks are dropped. The 144 flames outlive every spark, and no flame is ever dropped.
+- **4. Freeze, Clear, Puzzle:** frozen for 0.8 s of real time plus forced stepping, the particle clock and every particle's age stand still while still drawn; 0.2 s after unfreezing the clock has moved 0.2 s. A real tap on Clear All leaves no particles and nothing drawn. Entering Puzzle mode removes them too, and the L1 scripted shot still wins with no particle and no crackle.
+- **5. Smoke:** every ember of a burn-out crumble that expires leaves one 4-particle puff (4 embers → 4 puffs, 16 particles). A zero-fragment crumble at the body cap leaves one 8-particle puff.
+- **6. Crackle:** the target gain is 0.07 with one fire and 0.14 with four (exactly √4 : √1), and the live gain matches within 6%. Freeze fades it out (live gain 0 within 0.8 s), and unfreezing brings it back to 0.14. When the last fire chars, it is still fading 0.1 s later and silent and torn down 0.8 s later: two starts and two stops in all. Clear All and Puzzle entry each stop it.
+- **7. Whoosh limit:** a 5 × 5 block of touching wood is lit at the centre and spreads in real time. Every ignition asks for a whoosh, some are skipped, and no 1-second window holds more than 4 (typically 24 ignitions → 9 whooshes).
+- **8. Fizz:** with 24 burning, a Torch tap on a 25th block reports `capped`, plays one voiced fizz, makes no whoosh and lights nothing.
+- **9. Ignition haptic:** five Torch ignitions at once give one 15 ms buzz, and one more 600 ms later gives a second. During the real-time spread (7), the buzzes are at least 500 ms apart. The fizz requests no buzz.
+- **10. Mute:** a real tap on Mute cuts the crackle (live gain 0, master 0). 18 more ignitions count their whooshes but voice none, and a fizz at the cap is counted but not voiced. Unmuting brings the crackle back at the 24-fire level.
+- **11. Photo:** six burning blocks, frozen, photographed with the particles shown, hidden and shown again. Hiding them changes a patch of mostly warm pixels; the two shown photos match exactly.
+- **12. Loop test with particles:** the 4A-2a pile (7) again, with particles on. It is timed in 1-second slices, with interleaved frames with and without particles after every 5 s.
+  - Every 4A-2a loop assertion holds.
+  - The pool peaks at 200 and drops sparks and smoke, never a flame, and every burning body has exactly 6 flames at every sample.
+  - The physics step p95, particles included, stays under 16.7 ms.
+  - The particles add exactly one draw call and under 1 ms of main-thread time per frame.
+  - On the CPU rasteriser a whole frame grows by less than a third.
+  - It prints a `BENCH fire particles:` line.
+- **14. Layout:** at 360×740 and 740×360, a block lit by a real Torch tap carries its 6 flames, drawn, with the HUD and deck in place and no overflow. `51-fire-particles-<W>x<H>.png` is saved.
+- **13** is the rest of the suite: every 4A-2a fire check and the Puzzle checks still pass unchanged.
 
 Strokes that must be fast carry explicit event timestamps. Headless SwiftShader can stall a DevTools touch call for a whole slow frame, which would otherwise make a flick look like "move, pause, lift".
 

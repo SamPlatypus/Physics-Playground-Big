@@ -49,6 +49,7 @@ import { ELEMENTS, ELEMENT_IDS, ELEMENT_INDEX, ELEMENT_LOOKS, WOOD_GRAIN, isElem
 import { CONDUCTIVITY, GLOW, HEAT, MELT, NO_PIN, clamp01, glowAmount, heatTick, meltGain, meltStepsFor, smoothstep } from './heat'
 import { FIRE, canIgnite, charAmount, fireGlow, fireTick, type FireBody, type FireHooks, type FireTickStats } from './fire'
 import { Explosions, ImpactRings, LaserOverlay, SingularityFx } from './effects'
+import { FIRE_FX, FireParticles, type FireFxStats } from './fireFx'
 import {
   CUBE_FORM,
   CYLINDER_FORM,
@@ -108,6 +109,14 @@ export interface AudioSink {
   slice(): void
   /** Ice melt step: a short hiss (rate-limited by the sink). */
   melt(): void
+  /** Something caught fire: a whoosh (rate-limited by the sink to 4 a second). */
+  ignite(): void
+  /** A Torch tap at the 24-fire cap: a short fizz. */
+  fizz(): void
+  /** Bodies burning now: the crackle loop follows it (gain ∝ √n, fading out at 0). */
+  fire(burning: number): void
+  /** Every fire is out at once (Clear All, Puzzle entry, scene load): stop the crackle. */
+  stopFire(): void
   explosion(hop: number): void
   tremor(duration: number): void
   singularity(type: SingularityType | null): void
@@ -598,6 +607,12 @@ export class PhysicsEngine {
   private readonly tetherLine: THREE.Line<THREE.BufferGeometry, THREE.LineBasicMaterial>
   private readonly impactRings: ImpactRings
   private readonly explosions: Explosions
+  /** Flames, ember sparks and smoke: one pool of 200, one draw call. */
+  private readonly fireFx: FireParticles
+  private readonly fxBurning: PhysObject[] = []
+  private readonly fxEmbers: PhysObject[] = []
+  /** Diagnostics: smoke bursts since the last Clear (ember expiry / zero-fragment crumble). */
+  private readonly smokeLog: { id: number; time: number; cause: 'ember' | 'crumble'; made: number }[] = []
   private readonly laser: LaserOverlay
   private readonly singularityFx: SingularityFx
 
@@ -890,6 +905,7 @@ export class PhysicsEngine {
     // ---------- Pooled effects ----------
     this.impactRings = new ImpactRings(this.scene)
     this.explosions = new Explosions(this.scene)
+    this.fireFx = new FireParticles(this.scene)
     this.singularityFx = new SingularityFx(this.scene)
     this.laser = new LaserOverlay(host)
     this.puzzleFx = new PuzzleFx(this.scene)
@@ -2105,6 +2121,53 @@ export class PhysicsEngine {
     }
   }
 
+  /**
+   * Frame timing with and without the fire particles, in the current state: `pairs`
+   * frames of each, interleaved (after a warm-up frame of each) so drift hits both
+   * alike. Per side: `cpu` is the main-thread cost (visuals and draw submission),
+   * `frame` adds waiting for the GPU to finish (a 1-pixel read-back), `calls` the draw
+   * calls. `particleWrite` is the particle buffer upload on its own. Medians, in ms.
+   */
+  debugRenderAB(pairs: number) {
+    const gl = this.renderer.getContext()
+    const px = new Uint8Array(4)
+    const alpha = this.frozen ? 1 : this.accumulator / FIXED_DT
+    const wasHidden = this.fireFx.isHidden
+    const median = (t: number[]) => {
+      const s = [...t].sort((a, b) => a - b)
+      return s.length ? (s[(s.length - 1) >> 1] + s[s.length >> 1]) / 2 : 0
+    }
+    const side = () => ({ frame: [] as number[], cpu: [] as number[], calls: 0, drawn: 0 })
+    const shown = side()
+    const hidden = side()
+    const write: number[] = []
+    for (let i = -1; i < pairs; i++) {
+      for (const [s, hide] of [[shown, false], [hidden, true]] as const) {
+        this.fireFx.setHidden(hide)
+        const t0 = performance.now()
+        this.updateVisuals(alpha, 0, t0 / 1000)
+        this.renderer.render(this.scene, this.camera)
+        const t1 = performance.now()
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px) // waits for the frame to finish
+        const t2 = performance.now()
+        if (i < 0) continue // warm-up
+        s.cpu.push(t1 - t0)
+        s.frame.push(t2 - t0)
+        s.calls = this.renderer.info.render.calls
+        s.drawn = this.fireFx.stats.drawn
+        if (!hide) {
+          const t3 = performance.now()
+          this.fireFx.render(alpha)
+          write.push(performance.now() - t3)
+        }
+      }
+    }
+    this.fireFx.setHidden(wasHidden)
+    this.markActive()
+    const out = (s: ReturnType<typeof side>) => ({ frame: median(s.frame), cpu: median(s.cpu), calls: s.calls, drawn: s.drawn })
+    return { pairs, shown: out(shown), hidden: out(hidden), particleWrite: { median: median(write), max: Math.max(0, ...write) }, particles: this.fireFx.count }
+  }
+
   /** The Torch on one body, exactly as a tap on it. */
   debugTorch(id: number): TorchResult | null {
     const obj = this.alive.find((o) => o.id === id)
@@ -2152,6 +2215,24 @@ export class PhysicsEngine {
   /** Forget the fire diagnostics (logs and peaks) without touching any body. */
   debugFireReset(): void {
     this.resetFireStats()
+    this.fireFx.resetStats()
+    this.smokeLog.length = 0
+  }
+
+  /**
+   * Fire particle test hooks: hide / show them (photo comparisons), or fill the pool
+   * with `n` smoke puffs or sparks at a point. Returns the particle stats.
+   */
+  debugFireFx(opts: { hidden?: boolean; fill?: 'smoke' | 'spark'; n?: number; at?: [number, number, number] } = {}): FireFxStats {
+    if (opts.hidden !== undefined) this.fireFx.setHidden(opts.hidden)
+    if (opts.fill) {
+      const at = new THREE.Vector3(...(opts.at ?? [0, 2, 0]))
+      const n = opts.n ?? FIRE_FX.cap
+      if (opts.fill === 'smoke') for (let k = 0; k < n; k++) this.fireFx.smoke(at, 1)
+      else this.fireFx.sparks(at, n)
+    }
+    this.markActive()
+    return this.fireFx.stats
   }
 
   /** The resolved look of every element in the active theme, read back from the live materials. */
@@ -2412,6 +2493,9 @@ export class PhysicsEngine {
         crumbles: this.crumbleLog.map((e) => ({ ...e, embers: [...e.embers] })),
         torch: this.torchLog.map((e) => ({ ...e })),
         torchArmed: this.mode === 'torch',
+        particles: this.fireFx.stats,
+        smoke: this.smokeLog.map((e) => ({ ...e })),
+        igniteBuzz: haptics.igniteCues,
       },
       restitution: this.restitution,
       friction: this.friction,
@@ -2934,7 +3018,11 @@ export class PhysicsEngine {
       if (this.crumbleLog.length > 256) this.crumbleLog.shift()
     }
     this.despawn(obj, 'instant')
-    if (!this.ensureCapacity(layout.length)) return
+    if (!this.ensureCapacity(layout.length)) {
+      // No room for fragments: a burning body that crumbles away leaves only smoke.
+      if (embers) this.puffSmoke(obj, 'crumble', parent.pos)
+      return
+    }
 
     const toCamera = this.camera.position.clone().sub(parent.pos).normalize()
     this.impactRings.spawn(parent.pos, toCamera, color, 0.9)
@@ -3357,6 +3445,11 @@ export class PhysicsEngine {
     this.resleepAfterStep = []
     this.meltLog.length = 0
     this.resetFireStats()
+    // Every fire is out: no particles, no crackle.
+    this.fireFx.clear()
+    this.fireFx.resetStats()
+    this.smokeLog.length = 0
+    this.audio?.stopFire()
   }
 
   private resetFireStats(): void {
@@ -3432,6 +3525,31 @@ export class PhysicsEngine {
     live.length = 0
   }
 
+  /** One particle step: flames on every burning body, sparks from embers still above T 0.4; the crackle level. */
+  private stepFireFx(): void {
+    const burning = this.fxBurning
+    const embers = this.fxEmbers
+    burning.length = 0
+    embers.length = 0
+    for (const o of this.alive) {
+      if (!o.body) continue
+      if (o.burning) burning.push(o)
+      else if (o.isEmber && o.temp > FIRE.emberIgnite) embers.push(o)
+    }
+    if (burning.length || embers.length || this.fireFx.count) this.fireFx.step(FIXED_DT, burning, embers, this.gravitySign < 0 ? 1 : -1)
+    // The crackle follows the number of fires (√n) and fades out when the last goes out.
+    this.audio?.fire(burning.length)
+    burning.length = 0
+    embers.length = 0
+  }
+
+  /** A short burst of smoke where `o` was (an expired ember, or a crumble with no room for embers). */
+  private puffSmoke(o: PhysObject, cause: 'ember' | 'crumble', at: THREE.Vector3 = o.currPos): void {
+    const made = this.fireFx.smoke(at, cause === 'ember' ? FIRE_FX.emberSmoke : FIRE_FX.crumbleSmoke)
+    this.smokeLog.push({ id: o.id, time: this.simTime, cause, made })
+    if (this.smokeLog.length > 128) this.smokeLog.shift()
+  }
+
   /**
    * Set a body on fire: held at T = 1 through the pinTemp hook for 6 s. Enforces the
    * core rule itself (Wood, not debris, never burned), whatever the caller checked.
@@ -3465,6 +3583,10 @@ export class PhysicsEngine {
           : [],
     })
     if (this.fireLog.length > 512) this.fireLog.shift()
+    // A whoosh (at most 4 a second), the crackle picks up, and a short buzz (at most 2 a second).
+    this.audio?.ignite()
+    this.audio?.fire(burning)
+    haptics.ignite()
     this.markActive()
     return true
   }
@@ -3486,6 +3608,7 @@ export class PhysicsEngine {
     if (burning > this.fireStats.maxBurning) this.fireStats.maxBurning = burning
     this.fireLog.push({ id: o.id, time: this.simTime, cause: 'slice', isDebris: o.isDebris, burningAfter: burning, sleeping: !!o.body?.isSleeping(), sources: [] })
     if (this.fireLog.length > 512) this.fireLog.shift()
+    this.audio?.fire(burning)
     this.markActive()
   }
 
@@ -3528,7 +3651,11 @@ export class PhysicsEngine {
     else if (!obj.body || obj.dieT !== null || obj.isDebris) result = 'ignored'
     else if (obj.element === 'wood') {
       if (!canIgnite(obj)) result = 'ignored'
-      else if (this.burningCount() >= FIRE.maxBurning) result = 'capped'
+      else if (this.burningCount() >= FIRE.maxBurning) {
+        // At the cap the tap fizzles: a short fizz, no ignition, no buzz.
+        result = 'capped'
+        this.audio?.fizz()
+      }
       else result = this.ignite(obj, 'torch') ? 'ignited' : 'ignored'
     } else {
       this.heatTo(obj, 1)
@@ -3798,6 +3925,7 @@ export class PhysicsEngine {
     const time = now / 1000
     let fx = this.impactRings.update(dt)
     fx = this.explosions.update(dt) || fx
+    if (this.fireFx.needsDraw) fx = true
     if (this.singularity) {
       this.singularityFx.update(dt, time)
       fx = true
@@ -4033,7 +4161,12 @@ export class PhysicsEngine {
 
       if (lin2 > SLEEP_SPEED_LIMIT ** 2 || ang2 > SLEEP_ANGULAR_LIMIT ** 2) allCalm = false
     }
-    for (const obj of expired) if (obj.body) this.despawn(obj, 'fade')
+    for (const obj of expired) {
+      if (!obj.body) continue
+      // An ember burning itself out goes up in a little smoke.
+      if (obj.isEmber) this.puffSmoke(obj, 'ember')
+      this.despawn(obj, 'fade')
+    }
 
     // 8. Explicit sleep thresholds (sleepSpeedLimit / sleepTimeLimit), applied island-safely.
     // Rapier already sleeps each contact island on its own; forcing individual bodies to
@@ -4061,6 +4194,9 @@ export class PhysicsEngine {
       this.runHeatTick()
       this.runFireTick()
     }
+
+    // 9b. Fire particles run on the same simulation clock (so Freeze pauses them).
+    if (!this.frozen) this.stepFireFx()
 
     // 10. Puzzle: decide the shot (once).
     if (this.puzzle) this.evaluatePuzzle()
@@ -4182,6 +4318,10 @@ export class PhysicsEngine {
       this.tetherLine.visible = false
       this.needsRender = true
     }
+
+    // Fire particles: flames follow their bodies' interpolated positions. Written on
+    // every render, so photos include them.
+    this.fireFx.render(alpha)
 
     if (animating) this.shadowDirty = true
     this.animating = animating

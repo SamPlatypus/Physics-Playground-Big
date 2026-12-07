@@ -12,6 +12,8 @@ const EXPLOSION_MIN_INTERVAL_MS = 200
 /** After an explosion pattern starts, collision rumbles stay quiet so they don't cut it short. */
 const EXPLOSION_QUIET_MS = 260
 const EXPLOSION_PATTERN = [40, 30, 80]
+/** A fast spread lights many bodies at once: one ignition buzz per 500 ms at most. */
+const IGNITE_MIN_INTERVAL_MS = 500
 /** Repeated over the 1.2 s quake. */
 const TREMOR_PATTERN = [40, 60, 40, 80, 50]
 
@@ -26,6 +28,9 @@ export const hapticsSupported = !!nav && typeof nav.vibrate === 'function'
 let enabled = true
 let lastRumbleAt = -Infinity
 let lastExplosionAt = -Infinity
+let lastIgniteAt = -Infinity
+/** Ignition buzz counters (diagnostics): requests, and the ones the debounce let through. */
+const igniteCues = { requested: 0, buzzed: 0 }
 
 function buzz(ms: number | number[]): boolean {
   if (!enabled || !hapticsSupported || !nav) return false
@@ -67,6 +72,17 @@ export const haptics = {
   victory(now: number = performance.now()): boolean {
     lastExplosionAt = Math.max(lastExplosionAt, now - EXPLOSION_QUIET_MS + 80)
     return buzz(40)
+  },
+  /** 15 ms — something caught fire (Torch or spread). Debounced to one per 500 ms; the cap fizz never buzzes. */
+  ignite(now: number = performance.now()): boolean {
+    igniteCues.requested++
+    if (now - lastIgniteAt < IGNITE_MIN_INTERVAL_MS) return false
+    lastIgniteAt = now
+    igniteCues.buzzed++
+    return buzz(15)
+  },
+  get igniteCues() {
+    return { ...igniteCues }
   },
   /** 15 ms — the laser severed an object (one per severed object). */
   slice: () => buzz(15),
