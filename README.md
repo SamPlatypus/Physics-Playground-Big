@@ -364,7 +364,7 @@ The 12 fire unit tests cover:
 
 `npm run test:touch` drives the dev server in an emulated Pixel 7 using real touch events over the Chrome DevTools Protocol. Start `npm run dev` first. It needs Playwright with Chromium available to Node (`npm i -D playwright && npx playwright install chromium` if you don't have it).
 
-The script checks 301 behaviours.
+The script checks 306 behaviours.
 
 **Phase 1**
 
@@ -516,6 +516,7 @@ Like the heat checks, these step the engine with `debugAdvance()` inside a singl
 - **15. Deferral:** with 24 burning, a block touching hot metal is ready at 1 s. It waits, retried on 45 ticks, and catches on the very tick the first fire burns out, which puts the count straight back to 24.
 - **16. Sleeping wood:** lighting a sleeping stack wakes nothing. The fire spreads through it while it sleeps, and the next to metal heats, until the burn-out crumble wakes the neighbours.
 - **17. Zero fragments:** at 150 bodies (five-high columns of cubes, asleep before shattering is switched back on) with recycling blocked, a burn-out crumble gets no fragments and the block is removed (149 left, no embers).
+- **Cap sphere (regression):** with 149 sleeping cubes and one resting sphere (150 bodies) and recycling blocked, an impact shatter of the sphere makes no fragments and removes it completely: 149 bodies, and no rigid body, collider or instance left. The count never goes above 150, and positions stay finite. A burning wood sphere also takes its fire with it: no embers, at most 200 particles, and the crackle loop count matches the burning count on every step.
 - **18. Freeze and Clear:**
   - Freeze holds burn ticks, exposure ticks and ember temperatures through 1 s of real time and forced stepping.
   - They all resume on unfreeze.

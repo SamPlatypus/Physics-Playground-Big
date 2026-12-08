@@ -3845,6 +3845,209 @@ let crashState = null
     await sleep(400)
   }
 
+  // =====================================================================
+  // Regression: a sphere shattering at the 150-body cap (fire 17 now uses cubes)
+  // =====================================================================
+  {
+    const ev = (fn, arg) => page.evaluate(fn, arg)
+    const benign = /GPU stall|swiftshader|Automatic fallback|WebGL.*performance/i
+    // One case: 149 sleeping cubes + one resting sphere (150), then an impact shatter with
+    // every slot held (recycling blocked: the cap leaves no room for fragments).
+    const capSphere = async (element) => {
+      await ev(() => {
+        const e = window.__playground
+        e.setFrozen(false)
+        e.setGravity(-9.81)
+        e.setDestructible(true)
+        e.debugBlockRecycling(false)
+        e.clearAll()
+        e.debugAdvance(0.4)
+        e.debugFireReset()
+      })
+      await sleep(450)
+      const err0 = errors.length
+      const setup = await ev((element) => {
+        const e = window.__playground
+        const W = e.world
+        // Despawned bodies leave the world at once: what is left now is the arena itself.
+        const fixed = { bodies: W.bodies.len(), colliders: W.colliders.len(), alive: e.alive.length }
+        // 149 cubes in fixed columns (6 × 5 on a 1 m grid, five high, the last top cube left out),
+        // each spawned 5 mm above where it rests.
+        const cubes = []
+        for (let i = 0; i < 149; i++) {
+          const layer = Math.floor(i / 30)
+          const c = i % 6
+          const r = Math.floor(i / 6) % 5
+          cubes.push(e.debugSpawnAt('cube', (c - 2.5) * 1.0, 0.48 + layer * 0.955, (r - 2) * 1.0, 0, 'standard'))
+        }
+        const asleep = (ids) => {
+          const s = e.debugSnapshot()
+          return ids.every((id) => s.bodies.find((b) => b.id === id)?.sleeping)
+        }
+        const t0 = e.simTime
+        while (!asleep(cubes) && e.simTime - t0 < 20) e.debugAdvance(0.25)
+        const cubesAsleep = asleep(cubes)
+        const cubeSettle = e.simTime - t0
+        // The sphere, on a clear patch of floor in front of the columns (radius 0.5).
+        const sphere = e.debugSpawnAt('sphere', 0, 0.52, 3.25, 0, element)
+        const t1 = e.simTime
+        while (!asleep([sphere]) && e.simTime - t1 < 10) e.debugAdvance(0.25)
+        const s = e.debugSnapshot()
+        const sb = s.bodies.find((b) => b.id === sphere)
+        return {
+          fixed,
+          cubesAsleep,
+          cubeSettle: +cubeSettle.toFixed(2),
+          sphere,
+          landed: !!sb && sb.sleeping && Math.abs(sb.pos[1] - 0.5) < 0.02 && Math.hypot(...sb.vel) < 0.01,
+          sphereY: sb && +sb.pos[1].toFixed(3),
+          n: s.bodies.length,
+          debris: s.bodies.filter((b) => b.isDebris).length,
+          sandbox: !s.puzzle,
+          world: [W.bodies.len() - fixed.bodies, W.colliders.len() - fixed.colliders],
+        }
+      }, element)
+      const run = await ev(({ sphere, fixed, element }) => {
+        const e = window.__playground
+        const a = window.__audio
+        const W = e.world
+        const fire = () => e.debugSnapshot().fire
+        let lit = null
+        if (element === 'wood') {
+          lit = e.debugTorch(sphere)
+          e.debugAdvance(0.5) // flames up, crackle running
+        }
+        const so = e.alive.find((o) => o.id === sphere)
+        const handles = { body: so.body.handle, collider: so.collider.handle }
+        const before = { n: e.alive.length, burning: fire().burning, particles: fire().particles.count, flames: fire().particles.flames, crackle: { ...a.fireState }, cues: { ...a.fireCues } }
+        const audioLive = !a.muted && a.ctx?.state === 'running'
+        e.debugBlockRecycling(true)
+        const nextId0 = e.nextId
+        const shards = e.debugShatter(sphere)
+        const right = { n: e.alive.length, burning: fire().burning, created: e.nextId - nextId0 }
+        // At least 2 s of simulation, checked after every step.
+        let maxN = right.n
+        let steps = 0
+        let bad = null
+        let maxParticles = fire().particles.count
+        let maxEmbers = 0
+        const t0 = e.simTime
+        while (e.simTime - t0 < 2 - 1e-9 || steps < 120) {
+          e.debugAdvance(1 / 60)
+          steps++
+          const s = e.debugSnapshot()
+          const n = e.alive.length
+          maxN = Math.max(maxN, n, s.bodies.length)
+          maxParticles = Math.max(maxParticles, s.fire.particles.count)
+          maxEmbers = Math.max(maxEmbers, s.fire.embers)
+          const why = []
+          if (s.bodies.length !== n) why.push('snapshot vs alive')
+          if (W.bodies.len() !== fixed.bodies + n) why.push(`rigid bodies ${W.bodies.len() - fixed.bodies}`)
+          if (W.colliders.len() !== fixed.colliders + n) why.push(`colliders ${W.colliders.len() - fixed.colliders}`)
+          if (!s.bodies.every((b) => b.pos.every(Number.isFinite) && b.vel.every(Number.isFinite))) why.push('non-finite')
+          if (element === 'wood') {
+            const st = a.fireState
+            const loops = a.fireCues.crackleStarts - a.fireCues.crackleStops
+            if (st.burning !== s.fire.burning) why.push(`audio counts ${st.burning} burning, engine ${s.fire.burning}`)
+            if (loops !== (s.fire.burning > 0 ? 1 : 0) || st.active !== s.fire.burning > 0) why.push(`crackle loops ${loops} (active ${st.active}) with ${s.fire.burning} burning`)
+          }
+          if (why.length && !bad) bad = { step: steps, why }
+        }
+        const s = e.debugSnapshot()
+        const crumble = s.fire.crumbles.find((c) => c.id === sphere)
+        e.debugBlockRecycling(false)
+        return {
+          lit,
+          audioLive,
+          before,
+          shards,
+          right,
+          steps,
+          sim: +(e.simTime - t0).toFixed(3),
+          maxN,
+          bad,
+          n: s.bodies.length,
+          gone: !s.bodies.some((b) => b.id === sphere) && !e.alive.some((o) => o.id === sphere),
+          debris: s.bodies.filter((b) => b.isDebris).length,
+          rigidBody: !!W.getRigidBody(handles.body),
+          collider: !!W.getCollider(handles.collider) || e.byCollider.has(handles.collider),
+          burning: s.fire.burning,
+          embers: s.fire.embers,
+          maxEmbers,
+          crumble: crumble && { reason: crumble.reason, embers: crumble.embers.length },
+          maxParticles,
+          particles: s.fire.particles.count,
+          crackle: { ...a.fireState },
+          cues: { ...a.fireCues },
+        }
+      }, { sphere: setup.sphere, fixed: setup.fixed, element })
+      // Let the app render: a removed body's instance is compacted out of its bucket on the next frame.
+      await sleep(300)
+      const inst = await ev(async (sphere) => {
+        const e = window.__playground
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+        return {
+          inBucket: e.buckets.some((b) => b.list.some((o) => o.id === sphere)),
+          listed: e.buckets.reduce((t, b) => t + b.list.length, 0),
+          drawn: e.buckets.reduce((t, b) => t + b.mesh.count, 0),
+          countsMatch: e.buckets.every((b) => b.mesh.count === b.list.length),
+          alive: e.alive.length,
+        }
+      }, setup.sphere)
+      const errs = errors.slice(err0).filter((x) => !benign.test(x))
+      await ev(() => {
+        const e = window.__playground
+        e.debugBlockRecycling(false)
+        e.clearAll()
+      })
+      await sleep(400)
+      return { setup, run, inst, errs }
+    }
+
+    // Case A: a plain (Standard) sphere.
+    const ca = await capSphere('standard')
+    const setupOk = (c) => c.setup.sandbox && c.setup.cubesAsleep && c.setup.landed && c.setup.n === 150 && c.setup.debris === 0 && c.setup.world.join() === '150,150'
+    const removedOk = (c) =>
+      c.run.shards?.length === 0 && c.run.right.created === 0 && c.run.right.n === 149 &&
+      c.run.n === 149 && c.run.gone && c.run.debris === 0 && !c.run.rigidBody && !c.run.collider &&
+      c.run.maxN <= 150 && c.run.bad === null && c.run.sim >= 2 &&
+      !c.inst.inBucket && c.inst.listed === c.inst.alive && c.inst.drawn === c.inst.alive && c.inst.countsMatch && c.inst.alive === 149 &&
+      c.errs.length === 0
+    const capDetail = (c) =>
+      `setup: 149 cubes asleep after ${c.setup.cubeSettle} s, sphere resting at y = ${c.setup.sphereY}, ${c.setup.n} bodies; ` +
+      `shatter → ${c.run.shards?.length} fragments, ${c.run.right.created} new bodies; after ${c.run.sim} s (${c.run.steps} steps): ${c.run.n} bodies (max ${c.run.maxN}), ` +
+      `rigid body ${c.run.rigidBody ? 'LEFT' : 'gone'}, collider ${c.run.collider ? 'LEFT' : 'gone'}, instance ${c.inst.inBucket ? 'LEFT' : 'gone'} (${c.inst.drawn} drawn / ${c.inst.alive} alive)` +
+      (c.run.bad ? `; step ${c.run.bad.step}: ${c.run.bad.why.join(', ')}` : '') +
+      (c.errs.length ? `; errors: ${c.errs.slice(0, 2).join(' | ')}` : '')
+    check('cap sphere A: setup is 149 sleeping cubes and one resting Standard sphere (150 bodies, sandbox, Earth gravity, Destructible on)', setupOk(ca), JSON.stringify(ca.setup))
+    check(
+      'cap sphere A: an impact shatter at the cap with every slot held makes no fragments and removes the sphere completely (149 bodies, no rigid body, collider or instance left, never > 150, positions finite, no errors)',
+      setupOk(ca) && removedOk(ca),
+      capDetail(ca),
+    )
+
+    // Case B: a burning wood sphere.
+    const cb = await capSphere('wood')
+    check('cap sphere B: setup is 149 sleeping cubes and one resting wood sphere (150 bodies)', setupOk(cb), JSON.stringify(cb.setup))
+    check(
+      'cap sphere B: the same holds for a burning wood sphere',
+      setupOk(cb) && removedOk(cb) && cb.run.lit === 'ignited',
+      `lit: ${cb.run.lit}; ` + capDetail(cb),
+    )
+    check(
+      'cap sphere B: its fire goes with it: burning 1 → 0, zero embers, ≤ 200 particles, and the crackle loop count matches the burning count on every step',
+      cb.run.before.burning === 1 && cb.run.right.burning === 0 && cb.run.burning === 0 &&
+        cb.run.crumble?.reason === 'shatter' && cb.run.crumble.embers === 0 && cb.run.embers === 0 && cb.run.maxEmbers === 0 &&
+        cb.run.before.flames === 6 && cb.run.maxParticles <= 200 &&
+        cb.run.audioLive && cb.run.before.crackle.active && cb.run.before.cues.crackleStarts - cb.run.before.cues.crackleStops === 1 &&
+        cb.run.bad === null && !cb.run.crackle.active && cb.run.cues.crackleStarts - cb.run.cues.crackleStops === 0,
+      `burning ${cb.run.before.burning} → ${cb.run.right.burning}; crumble ${JSON.stringify(cb.run.crumble)}, embers ${cb.run.embers} (max ${cb.run.maxEmbers}); ` +
+        `particles ${cb.run.before.particles} (${cb.run.before.flames} flames) → max ${cb.run.maxParticles}, now ${cb.run.particles}; ` +
+        `crackle before ${JSON.stringify({ active: cb.run.before.crackle.active, loops: cb.run.before.cues.crackleStarts - cb.run.before.cues.crackleStops })}, ` +
+        `after ${JSON.stringify({ active: cb.run.crackle.active, fading: cb.run.crackle.fading, loops: cb.run.cues.crackleStarts - cb.run.cues.crackleStops })}; audio live ${cb.run.audioLive}`,
+    )
+  }
+
   // ---- Pass 4A-1 layout: material chip and picker at 360×740 and 740×360 ----
   for (const vp of [
     { name: '360x740 portrait', width: 360, height: 740 },
