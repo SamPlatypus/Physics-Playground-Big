@@ -37,8 +37,12 @@ export const SAND = {
   bodyFriction: 0.7,
   /** Sleep after moving slower than this (m/s) … */
   sleepSpeed: 0.02,
-  /** … for this many consecutive physics steps. */
-  sleepSteps: 30,
+  /**
+   * … for this many consecutive physics steps (1/3 s). The sleep window is tuned down
+   * from 30: with 30, a few grains creeping down a flank just above the sleep speed
+   * could keep a pile awake for seconds before they slipped and stopped.
+   */
+  sleepSteps: 20,
   /** Speed for the sleep test is the displacement averaged with this weight per step. */
   sleepSmoothing: 0.25,
   /** A body faster than this (m/s linear or rad/s angular) wakes the sand around it. */
@@ -1172,8 +1176,9 @@ export class SandSim {
    * Packed particle k touches a surface (outward normal n, penetration pen) moving at
    * (bvx, bvy, bvz) at the contact point. Velocities are implied by this step's
    * displacement, v = (x − x₀) / dt, so this is the body rule in position form:
-   *  - move out along n by the penetration;
-   *  - v_rel = v − v_body: its inward normal part is removed (restitution 0) …
+   *  - move out along n by the penetration (the grain ends on the surface);
+   *  - v_rel = v − v_body: its inward normal part is removed (restitution 0) by moving
+   *    the step's start point x₀ along n, so the implied velocity no longer closes …
    *  - … and Coulomb friction (μ) removes up to μ × |normal change| of the tangential
    *    part, so the grain ends at v_body + corrected v_rel (carried or pushed).
    */
@@ -1190,10 +1195,11 @@ export class SandSim {
     const dn = rx * nx + ry * ny + rz * nz
     let push = pen
     if (dn < 0) {
-      // Still closing on the surface: stop dead.
-      qx[k] -= nx * dn
-      qy[k] -= ny * dn
-      qz[k] -= nz * dn
+      // Still closing on the surface: that part of the velocity goes (the position
+      // stays on the surface; only where the step "started" moves).
+      qox[k] += nx * dn
+      qoy[k] += ny * dn
+      qoz[k] += nz * dn
       push -= dn
     }
     rx -= nx * dn
