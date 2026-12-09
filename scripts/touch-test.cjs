@@ -2572,28 +2572,40 @@ let crashState = null
     )
 
     // ---- 7. Loop test: one block lit in a dense 40-block wood pile, 60 s of sim ----
-    await fresh()
-    const pile = await ev(() => {
-      const e = window.__playground
-      e.setDestructible(false) // build the pile without breaking it
-      let seed = 7
-      const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
-      const ids = []
-      for (let batch = 0; batch < 5; batch++) {
-        for (let i = 0; i < 8; i++) {
-          const gx = (i % 3) - 1
-          const gz = Math.floor(i / 3) - 1
-          ids.push(e.debugSpawnAt('cube', gx * 1.02 + (rnd() - 0.5) * 0.3, 2.2 + batch * 0.9 + (i % 2) * 1.1, gz * 1.02 + (rnd() - 0.5) * 0.3, rnd() * Math.PI, 'wood'))
+    // The pile is dropped block by block, and how it settles varies from run to run
+    // (33–49 contacts seen): a loose pile can leave blocks the fire has no way to reach.
+    // So the arrangement needs a dense pile, ≥ 35 contacts, rebuilt (next seed) up to
+    // three times; the assertions on the fire are unchanged.
+    let pile = null
+    for (let attempt = 0; attempt < 3 && !(pile && pile.pairs >= 35); attempt++) {
+      await fresh()
+      pile = await ev((attempt) => {
+        const e = window.__playground
+        e.setDestructible(false) // build the pile without breaking it
+        let seed = 7 + 1000 * attempt
+        const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+        const ids = []
+        for (let batch = 0; batch < 5; batch++) {
+          for (let i = 0; i < 8; i++) {
+            const gx = (i % 3) - 1
+            const gz = Math.floor(i / 3) - 1
+            ids.push(e.debugSpawnAt('cube', gx * 1.02 + (rnd() - 0.5) * 0.3, 2.2 + batch * 0.9 + (i % 2) * 1.1, gz * 1.02 + (rnd() - 0.5) * 0.3, rnd() * Math.PI, 'wood'))
+          }
+          e.debugAdvance(1.6)
         }
-        e.debugAdvance(1.6)
-      }
-      e.debugAdvance(4)
+        e.debugAdvance(4)
+        const deg = ids.map((id) => e.debugContacts(id)?.touching.length ?? -1)
+        window.__pile7 = { ids, deg }
+        return { n: e.debugSnapshot().bodies.length, pairs: deg.reduce((a, b) => a + b, 0) / 2, attempt: attempt + 1 }
+      }, attempt)
+    }
+    pile.lit = await ev(() => {
+      const e = window.__playground
+      const { ids, deg } = window.__pile7
       e.setDestructible(true)
-      const deg = ids.map((id) => e.debugContacts(id)?.touching.length ?? -1)
       const start = ids[deg.indexOf(Math.max(...deg))]
       e.debugFireReset()
-      const lit = e.debugTorch(start)
-      return { n: e.debugSnapshot().bodies.length, pairs: deg.reduce((a, b) => a + b, 0) / 2, lit }
+      return e.debugTorch(start)
     })
     const runs = []
     for (let k = 0; k < 12; k++) {
@@ -2632,7 +2644,7 @@ let crashState = null
     check(
       'fire 7: 40-block pile, 60 s: nobody burns twice, ≤ 24 burning, fire goes out, ≤ 150 bodies, no debris ignitions',
       pile.n === 40 && pile.lit === 'ignited' && loop.twice === 0 && loop.maxBurning <= 24 && loop.burning === 0 && outAt >= 0 && loop.peak <= 150 && Math.max(...runs.map((r) => r.bodies)) <= 150 && loop.debris === 0 && loop.refused === 0 && loop.ignitions >= 30,
-      `${pile.pairs} contacts; ${loop.ignitions} burned (max ${loop.maxBurning} at once, deferred on ${loop.deferredTicks} ticks, ${loop.emberSpread} lit by embers), out by ${(outAt + 1) * 5} s; ${loop.crumbles} crumbles → ${loop.embers} embers; peak ${loop.peak} bodies`,
+      `${pile.pairs} contacts (pile ${pile.attempt}); ${loop.ignitions} burned (max ${loop.maxBurning} at once, deferred on ${loop.deferredTicks} ticks, ${loop.emberSpread} lit by embers), out by ${(outAt + 1) * 5} s; ${loop.crumbles} crumbles → ${loop.embers} embers; peak ${loop.peak} bodies`,
     )
     check(
       'fire 7: the frame budget holds while it burns (physics step p95 < 16.7 ms)',
@@ -3447,10 +3459,13 @@ let crashState = null
     const e5z = await ev(() => {
       const e = window.__playground
       e.setDestructible(false)
-      const kinds = ['cube', 'sphere', 'cylinder']
+      // Columns of cubes and upright cylinders, which stay put. (A sphere stacked on a
+      // sphere can roll off later and break, and at the cap, with recycling blocked, a
+      // broken body is simply gone: one body short of the count below.)
+      const kinds = ['cube', 'cylinder']
       let wood = -1
       for (let i = 0; i < 150; i++) {
-        const id = e.debugSpawnAt(kinds[i % 3], ((i % 6) - 2.5) * 1.0, 0.6 + Math.floor(i / 30) * 1.0, ((Math.floor(i / 6) % 5) - 2) * 1.0, 0, i === 0 ? 'wood' : 'standard')
+        const id = e.debugSpawnAt(kinds[i % 2], ((i % 6) - 2.5) * 1.0, 0.6 + Math.floor(i / 30) * 1.0, ((Math.floor(i / 6) % 5) - 2) * 1.0, 0, i === 0 ? 'wood' : 'standard')
         if (i === 0) wood = id
       }
       e.debugAdvance(2)
@@ -3729,28 +3744,38 @@ let crashState = null
     )
 
     // ---- 12 (and 2). The 40-block loop test with particles on: rules, the 200 cap, and timing ----
-    await fresh()
-    const pile = await ev(() => {
-      const e = window.__playground
-      e.setDestructible(false)
-      let seed = 7
-      const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
-      const ids = []
-      for (let batch = 0; batch < 5; batch++) {
-        for (let i = 0; i < 8; i++) {
-          const gx = (i % 3) - 1
-          const gz = Math.floor(i / 3) - 1
-          ids.push(e.debugSpawnAt('cube', gx * 1.02 + (rnd() - 0.5) * 0.3, 2.2 + batch * 0.9 + (i % 2) * 1.1, gz * 1.02 + (rnd() - 0.5) * 0.3, rnd() * Math.PI, 'wood'))
+    // The same pile as fire 7, with the same precondition: a dense pile (≥ 35 contacts),
+    // rebuilt with the next seed up to three times, since how it settles varies.
+    let pile = null
+    for (let attempt = 0; attempt < 3 && !(pile && pile.pairs >= 35); attempt++) {
+      await fresh()
+      pile = await ev((attempt) => {
+        const e = window.__playground
+        e.setDestructible(false)
+        let seed = 7 + 1000 * attempt
+        const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+        const ids = []
+        for (let batch = 0; batch < 5; batch++) {
+          for (let i = 0; i < 8; i++) {
+            const gx = (i % 3) - 1
+            const gz = Math.floor(i / 3) - 1
+            ids.push(e.debugSpawnAt('cube', gx * 1.02 + (rnd() - 0.5) * 0.3, 2.2 + batch * 0.9 + (i % 2) * 1.1, gz * 1.02 + (rnd() - 0.5) * 0.3, rnd() * Math.PI, 'wood'))
+          }
+          e.debugAdvance(1.6)
         }
-        e.debugAdvance(1.6)
-      }
-      e.debugAdvance(4)
+        e.debugAdvance(4)
+        const deg = ids.map((id) => e.debugContacts(id)?.touching.length ?? -1)
+        window.__pile12 = { ids, deg }
+        return { n: e.debugSnapshot().bodies.length, pairs: deg.reduce((a, b) => a + b, 0) / 2, attempt: attempt + 1 }
+      }, attempt)
+    }
+    pile.lit = await ev(() => {
+      const e = window.__playground
+      const { ids, deg } = window.__pile12
       e.setDestructible(true)
-      const deg = ids.map((id) => e.debugContacts(id)?.touching.length ?? -1)
       const start = ids[deg.indexOf(Math.max(...deg))]
       e.debugFireReset()
-      const lit = e.debugTorch(start)
-      return { n: e.debugSnapshot().bodies.length, lit }
+      return e.debugTorch(start)
     })
     const runs = []
     for (let k = 0; k < 12; k++) {
@@ -3815,7 +3840,7 @@ let crashState = null
     check(
       'fire fx 12: loop test with particles: nobody burns twice, ≤ 24 burning, fire goes out, ≤ 150 bodies, no debris ignitions',
       pile.n === 40 && pile.lit === 'ignited' && loop.twice === 0 && loop.maxBurning <= 24 && loop.burning === 0 && outAt >= 0 && loop.peak <= 150 && Math.max(...samples.map((s) => s.bodies)) <= 150 && loop.debris === 0 && loop.refused === 0 && loop.ignitions >= 30,
-      `${loop.ignitions} burned (max ${loop.maxBurning} at once), out by ${(outAt + 1) * 5} s; ${loop.crumbles} crumbles → ${loop.embers} embers; peak ${loop.peak} bodies`,
+      `${pile.pairs} contacts (pile ${pile.attempt}); ${loop.ignitions} burned (max ${loop.maxBurning} at once), out by ${(outAt + 1) * 5} s; ${loop.crumbles} crumbles → ${loop.embers} embers; peak ${loop.peak} bodies`,
     )
     check(
       'fire fx 2 / 12: through the loop test the pool never exceeds 200 and every burning body keeps its 6 flames',
@@ -4423,6 +4448,9 @@ let crashState = null
   // Pass 4B-1: sand — the Pour tool, the particle pool, piles, bodies, sleep and
   // wake, and the sandbox tools around it (scripts/touch-sand.cjs, a page of its own)
   // =====================================================================
+  // The main page's checks are all done. Park it on a blank page so nothing in it
+  // animates (and competes for the CPU) while the sand section times its particle step.
+  await page.goto('about:blank')
   await require('./touch-sand.cjs')({ browser, devices, URL, OUT, check, sleep })
 
   const ctx3 = await browser.newContext({ ...devices['Pixel 7'] })

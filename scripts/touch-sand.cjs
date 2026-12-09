@@ -823,9 +823,17 @@ module.exports = async function sandTests({ browser, devices, URL, OUT, check, s
     e.debugSandParams({ sleepSteps: 1e9 })
     e.debugSandWakeAll()
     e.debugAdvance(0.5)
-    e.debugSandReset()
-    e.debugAdvance(400 / 60)
-    const awake = e.debugSandTimings(1990)
+    // Three blocks of 400 steps; the median block is the one judged (all three are
+    // reported). The test machine is shared: a stall on the host can slow one block by
+    // a fifth while a slower solver slows them all.
+    const blocks = []
+    for (let b = 0; b < 3; b++) {
+      e.debugSandReset()
+      e.debugAdvance(400 / 60)
+      blocks.push(e.debugSandTimings(1990))
+    }
+    const awake = [...blocks].sort((x, y) => x.avg - y.avg)[1]
+    awake.blocks = blocks.map((x) => +x.avg.toFixed(3))
     const awakeCount = e.debugSandStats().awake
     e.debugSandParams({ sleepSteps: base.sleepSteps })
     const settle = window.__sd.settle(15)
@@ -835,9 +843,9 @@ module.exports = async function sandTests({ browser, devices, URL, OUT, check, s
     return { awake, awakeCount, settle, settled, count: e.debugSandStats().count, restored: e.debugSandParams({}).sleepSteps === base.sleepSteps && base.sleepSteps < 1e6 }
   })
   check(
-    `sand 17: 2000 awake grains step in ${bench.awake.avg.toFixed(2)} ms on average (≤ 1.5 ms), p95 ${bench.awake.p95.toFixed(2)} ms (≤ 3 ms)`,
+    `sand 17: 2000 awake grains step in ${bench.awake.avg.toFixed(2)} ms on average (≤ 1.5 ms), p95 ${bench.awake.p95.toFixed(2)} ms (≤ 3 ms), median of three 400-step blocks`,
     bench.count === 2000 && bench.awakeCount === 2000 && bench.awake.samples >= 380 && bench.awake.avg <= 1.5 && bench.awake.p95 <= 3,
-    `${bench.awake.samples} steps: avg ${bench.awake.avg.toFixed(3)} ms, p95 ${bench.awake.p95.toFixed(3)} ms, max ${bench.awake.max.toFixed(3)} ms`,
+    `${bench.awake.samples} steps: avg ${bench.awake.avg.toFixed(3)} ms, p95 ${bench.awake.p95.toFixed(3)} ms, max ${bench.awake.max.toFixed(3)} ms (block averages ${bench.awake.blocks.join(' / ')} ms)`,
   )
   check(
     `sand 17: a settled 2000-grain pile costs ${bench.settled.avg.toFixed(3)} ms per step (≤ 0.2 ms)`,
@@ -845,7 +853,7 @@ module.exports = async function sandTests({ browser, devices, URL, OUT, check, s
     `${bench.settled.samples} steps asleep (settled in ${bench.settle} s): avg ${bench.settled.avg.toFixed(3)} ms, p95 ${bench.settled.p95.toFixed(3)} ms`,
   )
   console.log(
-    `BENCH sand step: 2000 awake — avg ${bench.awake.avg.toFixed(3)} ms · p95 ${bench.awake.p95.toFixed(3)} ms · max ${bench.awake.max.toFixed(3)} ms; settled — avg ${bench.settled.avg.toFixed(3)} ms`,
+    `BENCH sand step: 2000 awake — avg ${bench.awake.avg.toFixed(3)} ms · p95 ${bench.awake.p95.toFixed(3)} ms · max ${bench.awake.max.toFixed(3)} ms (blocks ${bench.awake.blocks.join(' / ')}); settled — avg ${bench.settled.avg.toFixed(3)} ms`,
   )
 
   // ---- 18. Everything finite, no errors ----
