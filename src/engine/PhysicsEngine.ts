@@ -4,6 +4,8 @@ import type * as RAPIER from '@dimforge/rapier3d-compat'
 import {
   ARENA,
   BLAST_FRACTURE_RADIUS,
+  CUBE_BEVEL,
+  CUBE_SIZE,
   BLAST_MAX_SPEED,
   BLAST_RADIUS,
   CHAIN_DELAY_STEPS,
@@ -59,6 +61,8 @@ import {
   createColliderDesc,
   createFormGeometries,
   formBoundingRadius,
+  formHullPoints,
+  formLocalBounds,
   formVisualScale,
   formVolume,
   makeForm,
@@ -66,6 +70,8 @@ import {
   type FormType,
 } from './forms'
 import { haptics } from './haptics'
+import { ASLEEP, FREE, SAND, SandShape, SandSim, hullPlanes, makeSandBody, sdf, type SandBody, type SandStats } from './sand'
+import { SandFx } from './sandFx'
 import {
   createFloorMaterial,
   createGlassMaterial,
@@ -113,6 +119,8 @@ export interface AudioSink {
   ignite(): void
   /** A Torch tap at the 24-fire cap: a short fizz. */
   fizz(): void
+  /** Pouring reached the sand pool's cap: one soft tick per hold. */
+  pourFull(): void
   /** Bodies burning now: the crackle loop follows it (gain ∝ √n, fading out at 0). */
   fire(burning: number): void
   /** Every fire is out at once (Clear All, Puzzle entry, scene load): stop the crackle. */
@@ -285,6 +293,8 @@ interface PhysObject extends FireBody {
   role: PuzzleRole | null
   /** Never fractures or detonates (the slingshot ball, the target). */
   unbreakable: boolean
+  /** Hull forms (shards): the collider's face planes for the sand, built once at creation (and on a melt step). */
+  sandPlanes: Float32Array | null
 }
 
 interface BodyInit {
@@ -438,6 +448,66 @@ const STEP_TIMING_SAMPLES = 240
 
 // Scratch objects reused every frame so the hot loop doesn't allocate.
 const _v1 = new THREE.Vector3()
+const _sbMin = new THREE.Vector3()
+const _sbMax = new THREE.Vector3()
+const _sq1 = new THREE.Quaternion()
+/** A scratch body for wake boxes (despawn, melt). */
+const _wakeBody = makeSandBody()
+const _sdOut = { d: 0, nx: 0, ny: 1, nz: 0 }
+
+/** Pour tool: grains per second, spout height above the surface under it, column spread, start speed. */
+export const POUR = {
+  rate: 200,
+  height: 0.9,
+  spread: 0.15,
+  speed: 1,
+  /** Column (m) searched for the surface under the spout. */
+  column: 0.3,
+} as const
+
+/** Sand step timings kept for the benchmark (one per physics step while there is sand). */
+const SAND_TIMING_SAMPLES = 1200
+
+function shardPlanes(f: Form): Float32Array | null {
+  if (f.type !== 'shard') return null
+  const pts = formHullPoints(f)
+  return pts ? hullPlanes(pts) : null
+}
+
+/**
+ * World AABB of a body at a pose (from its form's local bounds), written into `b`.
+ */
+function worldAabb(f: Form, pos: THREE.Vector3, q: THREE.Quaternion, b: SandBody): void {
+  formLocalBounds(f, _sbMin, _sbMax)
+  const cx = (_sbMin.x + _sbMax.x) / 2
+  const cy = (_sbMin.y + _sbMax.y) / 2
+  const cz = (_sbMin.z + _sbMax.z) / 2
+  const ex = (_sbMax.x - _sbMin.x) / 2
+  const ey = (_sbMax.y - _sbMin.y) / 2
+  const ez = (_sbMax.z - _sbMin.z) / 2
+  const { x: qx, y: qy, z: qz, w: qw } = q
+  const m00 = 1 - 2 * (qy * qy + qz * qz)
+  const m01 = 2 * (qx * qy - qz * qw)
+  const m02 = 2 * (qx * qz + qy * qw)
+  const m10 = 2 * (qx * qy + qz * qw)
+  const m11 = 1 - 2 * (qx * qx + qz * qz)
+  const m12 = 2 * (qy * qz - qx * qw)
+  const m20 = 2 * (qx * qz - qy * qw)
+  const m21 = 2 * (qy * qz + qx * qw)
+  const m22 = 1 - 2 * (qx * qx + qy * qy)
+  const wx = pos.x + m00 * cx + m01 * cy + m02 * cz
+  const wy = pos.y + m10 * cx + m11 * cy + m12 * cz
+  const wz = pos.z + m20 * cx + m21 * cy + m22 * cz
+  const hx = Math.abs(m00) * ex + Math.abs(m01) * ey + Math.abs(m02) * ez
+  const hy = Math.abs(m10) * ex + Math.abs(m11) * ey + Math.abs(m12) * ez
+  const hz = Math.abs(m20) * ex + Math.abs(m21) * ey + Math.abs(m22) * ez
+  b.minX = wx - hx
+  b.minY = wy - hy
+  b.minZ = wz - hz
+  b.maxX = wx + hx
+  b.maxY = wy + hy
+  b.maxZ = wz + hz
+}
 const _v2 = new THREE.Vector3()
 const _v3 = new THREE.Vector3()
 const _q1 = new THREE.Quaternion()
@@ -691,6 +761,20 @@ export class PhysicsEngine {
   private recycleBlocked = false
   /** A Torch tap in progress (the pointer is ours until it lifts). */
   private torchPointer: number | null = null
+  /** Sand: the particle pool and its one instanced draw call. */
+  private readonly sand: SandSim
+  private readonly sandFx: SandFx
+  /** The Pour tool's held finger (null when not pouring). */
+  private pour: { pointerId: number; x: number; z: number; acc: number; ticked: boolean } | null = null
+  /** Pour diagnostics: holds started, grains made, grains refused at the cap, soft ticks. */
+  private pourStats = { holds: 0, emitted: 0, refused: 0, fullTicks: 0 }
+  /** Per physics step with sand: the whole sand step (ms) and the awake count after it. */
+  private readonly sandTimings = new Float32Array(SAND_TIMING_SAMPLES)
+  private readonly sandAwakeAt = new Uint16Array(SAND_TIMING_SAMPLES)
+  private sandTimingCursor = 0
+  private sandTimingCount = 0
+  /** Body id per sand body slot this step (diagnostics). */
+  private readonly sandBodyIds: number[] = []
   /** Bodies created "asleep": put to sleep after the next step, once their contacts exist. */
   private sleepAfterStep: PhysObject[] = []
   private detonations: { obj: PhysObject; dueStep: number }[] = []
@@ -906,6 +990,8 @@ export class PhysicsEngine {
     this.impactRings = new ImpactRings(this.scene)
     this.explosions = new Explosions(this.scene)
     this.fireFx = new FireParticles(this.scene)
+    this.sand = new SandSim({ halfX: ARENA.halfX, halfZ: ARENA.halfZ, height: ARENA.height })
+    this.sandFx = new SandFx(this.scene, this.sand, this.theme.sand)
     this.singularityFx = new SingularityFx(this.scene)
     this.laser = new LaserOverlay(host)
     this.puzzleFx = new PuzzleFx(this.scene)
@@ -1041,6 +1127,8 @@ export class PhysicsEngine {
     this.fractureQueue = []
     this.detonations = []
     this.resetHeat()
+    // Every grain goes too (back to the pool).
+    this.sand.clear()
     this.markActive()
   }
 
@@ -1071,6 +1159,8 @@ export class PhysicsEngine {
       }
     }
     if (!nowZero) this.gravitySign = Math.sign(y)
+    // Sand follows the new gravity: every grain wakes.
+    this.sand.wakeAll()
     this.markActive()
   }
 
@@ -1115,6 +1205,7 @@ export class PhysicsEngine {
     if (mode !== 'interact' && this.drag) this.endDrag(true)
     if (mode !== 'slice' && this.slice) this.endSlice()
     if (mode !== 'torch') this.endTorch()
+    if (mode !== 'pour') this.endPour()
     this.applyModeToControls()
   }
 
@@ -1327,6 +1418,7 @@ export class PhysicsEngine {
     m.stars.color.set(t.stars)
     m.stars.opacity = t.starsOpacity
     m.stars.visible = t.starsOpacity > 0
+    this.sandFx.setColor(t.sand)
     this.puzzleFx.applyTheme(t)
     // Element looks are uniform values (shared by the opaque and the ice material),
     // so a theme switch retunes them without compiling a shader.
@@ -1389,7 +1481,11 @@ export class PhysicsEngine {
       if (this.slice) this.endSlice()
       if (this.singularityGesture) this.endSingularityGesture(false)
       this.endTorch()
+      this.endPour()
       this.accumulator = 0
+    } else {
+      // Freeze release: every grain wakes (the world may have changed around it).
+      this.sand.wakeAll()
     }
     this.audio?.freeze(frozen)
     this.applyModeToControls()
@@ -1414,6 +1510,7 @@ export class PhysicsEngine {
     }
     this.tremor = { t: 0, duration: TREMOR.duration, bounces: 0 }
     this.lastTremor = { start: this.simTime, end: null }
+    this.sand.wakeAll()
     this.calmTime = 0
     haptics.tremor()
     this.audio?.tremor(TREMOR.duration)
@@ -1460,6 +1557,7 @@ export class PhysicsEngine {
     // Keep everything awake while the ground shakes (bodies could doze off mid-quake).
     if (this.stepCount % 6 === 0) {
       for (const obj of this.alive) if (obj.body && obj !== this.drag?.obj) obj.body.wakeUp()
+      this.sand.wakeAll()
     }
     // A few subtle vertical bounces off the "down" surface.
     const due = Math.floor((tr.t / duration) * TREMOR.bounces)
@@ -1475,6 +1573,8 @@ export class PhysicsEngine {
         const dv = TREMOR.bounceSpeed * env * (0.7 + Math.random() * 0.6)
         body.applyImpulse({ x: 0, y: up * dv * obj.mass, z: 0 }, true)
       }
+      // Grains near the down surface get the same kick.
+      this.sand.bounce(up, 0.6 + SAND.radius, TREMOR.bounceSpeed * env)
     }
   }
 
@@ -1511,6 +1611,9 @@ export class PhysicsEngine {
     for (const obj of [...this.alive]) this.despawn(obj, 'instant')
     this.fractureQueue = []
     this.detonations = []
+    // Sand is not stashed: every grain is gone for good, and Pour is off in Puzzle mode.
+    this.endPour()
+    this.sand.clear()
     // Heat and fire pause in Puzzle mode; every fire goes out (burning bodies are in the
     // stash as charred) and the sandbox comes back cold.
     this.endTorch()
@@ -1949,6 +2052,9 @@ export class PhysicsEngine {
     for (const obj of [...this.alive]) this.despawn(obj, 'instant')
     this.fractureQueue = []
     this.detonations = []
+    // Saves hold no sand: a loaded scene starts without any.
+    this.endPour()
+    this.sand.clear()
     // Elements and charred wood are saved; temperatures, pins, melt progress and
     // fires start over (cold, nothing burning).
     this.resetHeat()
@@ -2166,6 +2272,227 @@ export class PhysicsEngine {
     this.markActive()
     const out = (s: ReturnType<typeof side>) => ({ frame: median(s.frame), cpu: median(s.cpu), calls: s.calls, drawn: s.drawn })
     return { pairs, shown: out(shown), hidden: out(hidden), particleWrite: { median: median(write), max: Math.max(0, ...write) }, particles: this.fireFx.count }
+  }
+
+  /** Sand pool, wake and pour counters (diagnostics). */
+  debugSandStats(): SandStats & { pour: { holds: number; emitted: number; refused: number; fullTicks: number; active: boolean } } {
+    return { ...this.sand.stats, pour: { ...this.pourStats, active: this.pour !== null } }
+  }
+
+  /** Forget the sand counters (peaks, wakes, steps) and the timing samples; the grains stay. */
+  debugSandReset(): void {
+    this.sand.resetStats()
+    this.pourStats = { holds: 0, emitted: 0, refused: 0, fullTicks: 0 }
+    this.sandTimingCursor = 0
+    this.sandTimingCount = 0
+  }
+
+  /**
+   * Put grains in the arena directly: `points` (x, y, z each), or a block of
+   * `n` grains on a lattice centred at `at`, `cols` × `cols` per layer at `spacing`.
+   * Returns how many were made (the pool may refuse some).
+   */
+  debugSandSpawn(opts: { points?: number[][]; at?: [number, number, number]; n?: number; cols?: number; spacing?: number; velocity?: [number, number, number] }): number {
+    const v = opts.velocity ?? [0, 0, 0]
+    let made = 0
+    if (opts.points) {
+      for (const p of opts.points) if (this.sand.spawn(p[0], p[1], p[2], v[0], v[1], v[2]) >= 0) made++
+    } else if (opts.at) {
+      const n = opts.n ?? 100
+      const cols = opts.cols ?? 10
+      const sp = opts.spacing ?? 2 * SAND.radius + 0.004
+      const [cx, cy, cz] = opts.at
+      for (let k = 0; k < n; k++) {
+        const layer = Math.floor(k / (cols * cols))
+        const i = k % cols
+        const j = Math.floor(k / cols) % cols
+        const x = cx + (i - (cols - 1) / 2) * sp
+        const z = cz + (j - (cols - 1) / 2) * sp
+        if (this.sand.spawn(x, cy + layer * sp, z, v[0], v[1], v[2]) >= 0) made++
+      }
+    }
+    this.markActive()
+    return made
+  }
+
+  /** Every grain away (the Clear All path for the sand alone). */
+  debugSandClear(): void {
+    this.sand.clear()
+    this.markActive()
+  }
+
+  /** Wake every grain now (as a gravity change does). */
+  debugSandWakeAll(): void {
+    this.sand.wakeAll()
+  }
+
+  /** Live grains: [x, y, z, awake (1) / asleep (0), slot] each. */
+  debugSandGrains(): number[][] {
+    const s = this.sand
+    const out: number[][] = []
+    for (let i = 0; i < s.highWater; i++) {
+      const st = s.state[i]
+      if (st === FREE) continue
+      out.push([s.px[i], s.py[i], s.pz[i], st === ASLEEP ? 0 : 1, i])
+    }
+    return out
+  }
+
+  /**
+   * Geometry check of every live grain against every live body and the arena:
+   * the smallest signed distance from a grain centre to each body (the sand's own
+   * shape for that body: sliced halves as primitive + cut plane, shards as hull
+   * planes), grains below the floor, and non-finite positions or velocities.
+   */
+  debugSandCheck() {
+    const s = this.sand
+    this.fillSandBodies()
+    const bodies: { id: number; form: FormType; shape: number; planes: number; minSd: number; near: number }[] = []
+    for (let k = 0; k < s.nBodies; k++) {
+      const b = s.bodies[k]
+      const o = this.alive.find((a) => a.id === this.sandBodyIds[k])!
+      _sq1.set(b.qx, b.qy, b.qz, b.qw).invert()
+      let minSd = Infinity
+      let near = 0
+      for (let i = 0; i < s.highWater; i++) {
+        if (s.state[i] === FREE) continue
+        _v1.set(s.px[i] - b.px, s.py[i] - b.py, s.pz[i] - b.pz).applyQuaternion(_sq1)
+        sdf(b, _v1.x, _v1.y, _v1.z, _sdOut)
+        if (_sdOut.d < minSd) minSd = _sdOut.d
+        if (_sdOut.d < SAND.radius + 0.02) near++
+      }
+      bodies.push({ id: o.id, form: o.form.type, shape: b.shape, planes: b.planes ? b.planes.length / 4 : 0, minSd, near })
+    }
+    let belowFloor = 0
+    let nonFinite = 0
+    let minY = Infinity
+    let maxY = -Infinity
+    let outside = 0
+    const r = SAND.radius
+    for (let i = 0; i < s.highWater; i++) {
+      if (s.state[i] === FREE) continue
+      const vals = [s.px[i], s.py[i], s.pz[i], s.vx[i], s.vy[i], s.vz[i]]
+      if (!vals.every(Number.isFinite)) nonFinite++
+      if (s.py[i] < r - 0.001) belowFloor++
+      if (Math.abs(s.px[i]) > ARENA.halfX - r + 0.001 || Math.abs(s.pz[i]) > ARENA.halfZ - r + 0.001 || s.py[i] > ARENA.height - r + 0.001) outside++
+      minY = Math.min(minY, s.py[i])
+      maxY = Math.max(maxY, s.py[i])
+    }
+    return { radius: r, count: s.count, awake: s.awake, bodies, belowFloor, outside, nonFinite, minY, maxY }
+  }
+
+  /**
+   * Sand step timings since the last reset (ms per physics step with sand, the whole
+   * sand step: bodies, spout and solve), split by how many grains were awake.
+   */
+  debugSandTimings(minAwake = 0, maxAwake = Infinity) {
+    const n = Math.min(this.sandTimingCount, SAND_TIMING_SAMPLES)
+    const t: number[] = []
+    for (let k = 0; k < n; k++) {
+      const a = this.sandAwakeAt[k]
+      if (a >= minAwake && a <= maxAwake) t.push(this.sandTimings[k])
+    }
+    const sorted = [...t].sort((a, b) => a - b)
+    return {
+      samples: t.length,
+      avg: t.reduce((a, b) => a + b, 0) / (t.length || 1),
+      p95: sorted[Math.floor(sorted.length * 0.95)] ?? 0,
+      max: sorted[sorted.length - 1] ?? 0,
+    }
+  }
+
+  /**
+   * The Pour gesture without a finger: start at a ground point (x, z), move it, or
+   * stop. Emission runs in the physics step exactly as a held finger's does.
+   */
+  debugPour(opts: { start?: [number, number]; move?: [number, number]; stop?: boolean }): boolean {
+    if (opts.stop) {
+      this.endPour()
+      return false
+    }
+    if (opts.start) {
+      if (this.puzzle || this.mode !== 'pour' || this.frozen) return false
+      this.endPour()
+      this.startPour(-1, opts.start[0], opts.start[1])
+    }
+    if (opts.move && this.pour) {
+      this.pour.x = opts.move[0]
+      this.pour.z = opts.move[1]
+    }
+    return this.pour !== null
+  }
+
+  /**
+   * A grab without a finger: `start` takes hold of a body where it is, `to` moves the
+   * drag target (the body follows through the solver as under a finger, at most
+   * 32 m/s), `end` lets go without a fling.
+   */
+  debugDrag(id: number, opts: { start?: boolean; to?: [number, number, number]; end?: boolean }): boolean {
+    if (opts.end) {
+      if (this.drag) this.endDrag(false)
+      return false
+    }
+    if (opts.start) {
+      const obj = this.alive.find((o) => o.id === id)
+      if (!obj?.body || this.frozen || this.puzzle) return false
+      if (this.drag) this.endDrag(false)
+      this.startDrag(obj, obj.currPos.clone(), -1, performance.now())
+    }
+    if (opts.to && this.drag) this.drag.target.set(opts.to[0], opts.to[1], opts.to[2])
+    return this.drag !== null
+  }
+
+  /**
+   * A body of any form at a pose (Euler angles in radians), not debris, protected from
+   * breaking: a long-lived shard (hull) or a hand-made half for geometry tests.
+   */
+  debugSpawnForm(type: FormType, dims: [number, number, number], at: [number, number, number], euler: [number, number, number] = [0, 0, 0]): number | null {
+    if (!FORM_TYPES.includes(type) || this.puzzle || !this.ensureCapacity(1)) return null
+    const obj = this.createBody({
+      form: makeForm(type, dims[0], dims[1], dims[2]),
+      material: type === 'shard' ? 'shard' : type === 'sphere' || type === 'hemisphere' ? 'sphere' : type === 'cylinder' || type === 'halfcyl' ? 'cylinder' : 'cube',
+      pos: new THREE.Vector3(...at),
+      quat: new THREE.Quaternion().setFromEuler(new THREE.Euler(...euler)),
+      colorIndex: 0,
+      isSliced: type === 'box' || type === 'hemisphere' || type === 'halfcyl',
+      grace: 1e6,
+    })
+    this.markActive()
+    return obj.id
+  }
+
+  /** What the GPU draws for the sand: one instanced mesh. */
+  debugSandRender() {
+    this.updateVisuals(this.frozen ? 1 : this.accumulator / FIXED_DT, 0, performance.now() / 1000)
+    const mesh = this.sandFx.mesh
+    const mat = mesh.material as THREE.MeshStandardMaterial
+    return {
+      count: mesh.count,
+      visible: mesh.visible,
+      drawn: this.sandFx.drawn,
+      castShadow: mesh.castShadow,
+      color: '#' + mat.color.getHexString(THREE.SRGBColorSpace),
+      themeSand: this.theme.sand,
+      programs: this.renderer.info.programs?.length ?? -1,
+      grains: this.sand.count,
+    }
+  }
+
+  /** Draw calls in one render with the sand shown and hidden (same frame otherwise). */
+  debugSandDrawCalls() {
+    const alpha = this.frozen ? 1 : this.accumulator / FIXED_DT
+    const was = this.sandFx.isHidden
+    const calls = (hide: boolean) => {
+      this.sandFx.setHidden(hide)
+      this.updateVisuals(alpha, 0, performance.now() / 1000)
+      this.renderer.render(this.scene, this.camera)
+      return this.renderer.info.render.calls
+    }
+    const hidden = calls(true)
+    const shown = calls(false)
+    this.sandFx.setHidden(was)
+    this.markActive()
+    return { shown, hidden, grains: this.sand.count }
   }
 
   /** The Torch on one body, exactly as a tap on it. */
@@ -2635,6 +2962,7 @@ export class PhysicsEngine {
     for (const b of this.buckets) b.mesh.dispose()
     this.impactRings.dispose()
     this.explosions.dispose()
+    this.sandFx.dispose()
     this.singularityFx.dispose()
     this.puzzleFx.dispose()
     this.laser.dispose()
@@ -2873,6 +3201,7 @@ export class PhysicsEngine {
       inCore: false,
       role: init.role ?? null,
       unbreakable: !!init.unbreakable,
+      sandPlanes: shardPlanes(init.form),
     }
     this.alive.push(obj)
     if (this.alive.length > this.fireStats.peakBodies) this.fireStats.peakBodies = this.alive.length
@@ -2893,6 +3222,8 @@ export class PhysicsEngine {
    */
   private despawn(obj: PhysObject, mode: 'shrink' | 'fade' | 'instant'): void {
     if (obj === this.drag?.obj) this.endDrag(false)
+    // Sand that rested on or against it wakes (its last box, grown by two grain radii).
+    if (obj.body) this.wakeSandAround(obj)
     this.untouch(obj)
     if (obj.collider) this.byCollider.delete(obj.collider.handle)
     if (obj.body) this.world.removeRigidBody(obj.body)
@@ -3358,6 +3689,8 @@ export class PhysicsEngine {
       if (o !== obj && !resting.has(o) && o.body?.isSleeping()) this.resleepAfterStep.push(o)
     }
 
+    // Sand on the shrinking block wakes and settles onto the smaller one.
+    this.wakeSandAround(obj)
     const k = MELT.shrink
     const d = obj.form.d
     const form = makeForm(obj.form.type, d.x * k, d.y * k, d.z * k)
@@ -3378,6 +3711,7 @@ export class PhysicsEngine {
     obj.collider = next
     this.byCollider.set(next.handle, obj)
     obj.form = form
+    obj.sandPlanes = shardPlanes(form)
     formVisualScale(form, obj.scale)
     obj.radius = formBoundingRadius(form)
     obj.mass = mass
@@ -3678,6 +4012,226 @@ export class PhysicsEngine {
     this.applyModeToControls()
   }
 
+  // =====================================================================
+  // Sand
+  // =====================================================================
+
+  /**
+   * One sand step: the spout (while pouring), the live bodies as the grains see them
+   * (pose and velocity at the end of this physics step), then the particle solve.
+   */
+  private stepSand(): void {
+    const sim = this.sand
+    if (!this.pour && sim.count === 0) return
+    const t0 = performance.now()
+    this.fillSandBodies()
+    if (this.pour) this.emitPour()
+    const ran = sim.stepsRun
+    if (sim.count > 0) {
+      const g = this.world.gravity
+      sim.step(FIXED_DT, g.x, g.y, g.z)
+    }
+    const ms = performance.now() - t0
+    if (sim.count > 0 || sim.stepsRun !== ran) {
+      const c = this.sandTimingCursor
+      this.sandTimings[c] = ms
+      this.sandAwakeAt[c] = sim.awake
+      this.sandTimingCursor = (c + 1) % SAND_TIMING_SAMPLES
+      this.sandTimingCount++
+    }
+    if (sim.stepsRun !== ran) this.needsRender = true
+  }
+
+  /** Every live body, as the sand sees it this step. */
+  private fillSandBodies(): void {
+    const sim = this.sand
+    const list = sim.bodies
+    let n = 0
+    for (const o of this.alive) {
+      if (!o.body) continue
+      let b = list[n]
+      if (!b) list[n] = b = makeSandBody()
+      this.toSandBody(o, b)
+      this.sandBodyIds[n] = o.id
+      n++
+    }
+    sim.nBodies = n
+    this.sandBodyIds.length = n
+  }
+
+  /**
+   * A body's shape, pose, velocity and world box for the sand. Velocities come from
+   * the last physics step's motion (a resting or sleeping body reads exactly zero).
+   * Sliced halves keep their own shape: a sphere half is a sphere cut by local y = 0, a
+   * lengthwise cylinder half a cylinder cut by local x = 0, cube halves are boxes, and
+   * shards use their hull's face planes (built once).
+   */
+  private toSandBody(o: PhysObject, b: SandBody): void {
+    const f = o.form
+    const { x, y, z } = f.d
+    b.a = x
+    b.b = y
+    b.c = z
+    b.r = 0
+    b.planes = null
+    switch (f.type) {
+      case 'cube':
+      case 'nitro':
+        b.shape = SandShape.Box
+        b.r = CUBE_BEVEL * (x / (CUBE_SIZE / 2))
+        break
+      case 'box':
+        b.shape = SandShape.Box
+        break
+      case 'sphere':
+        b.shape = SandShape.Sphere
+        break
+      case 'cylinder':
+        b.shape = SandShape.Cylinder
+        break
+      case 'hemisphere':
+        b.shape = SandShape.Hemisphere
+        break
+      case 'halfcyl':
+        b.shape = SandShape.HalfCylinder
+        break
+      case 'shard':
+        b.shape = SandShape.Hull
+        if (!o.sandPlanes) o.sandPlanes = shardPlanes(f)
+        b.planes = o.sandPlanes
+        break
+    }
+    const p = o.currPos
+    const q = o.currQuat
+    b.px = p.x
+    b.py = p.y
+    b.pz = p.z
+    b.qx = q.x
+    b.qy = q.y
+    b.qz = q.z
+    b.qw = q.w
+    const inv = 1 / FIXED_DT
+    b.vx = (p.x - o.prevPos.x) * inv
+    b.vy = (p.y - o.prevPos.y) * inv
+    b.vz = (p.z - o.prevPos.z) * inv
+    // Angular velocity from the rotation over the step: dq = q · prev⁻¹ (axis · angle / dt).
+    const dq = _sq1.copy(o.prevQuat).invert().premultiply(q)
+    if (dq.w < 0) dq.set(-dq.x, -dq.y, -dq.z, -dq.w)
+    const sn = Math.sqrt(dq.x * dq.x + dq.y * dq.y + dq.z * dq.z)
+    if (sn > 1e-9) {
+      const k = (2 * Math.atan2(sn, dq.w) * inv) / sn
+      b.wx = dq.x * k
+      b.wy = dq.y * k
+      b.wz = dq.z * k
+    } else {
+      b.wx = b.wy = b.wz = 0
+    }
+    worldAabb(f, p, q, b)
+  }
+
+  /** A body is going away or shrinking: wake the sand in its last box, grown by two radii. */
+  private wakeSandAround(o: PhysObject): void {
+    if (this.sand.count === 0) return
+    worldAabb(o.form, o.currPos, o.currQuat, _wakeBody)
+    const pad = 2 * SAND.radius
+    const b = _wakeBody
+    this.sand.wakeBox(b.minX - pad, b.minY - pad, b.minZ - pad, b.maxX + pad, b.maxY + pad, b.maxZ + pad)
+  }
+
+  /** The ground-plane (y = 0) point under a screen point, kept inside the arena. */
+  private pourPoint(clientX: number, clientY: number, out: THREE.Vector3): boolean {
+    const plane = new THREE.Plane(_up, 0)
+    if (!this.pointerToPlane(clientX, clientY, plane, out)) return false
+    const m = POUR.spread + SAND.radius
+    out.set(THREE.MathUtils.clamp(out.x, -ARENA.halfX + m, ARENA.halfX - m), 0, THREE.MathUtils.clamp(out.z, -ARENA.halfZ + m, ARENA.halfZ - m))
+    return true
+  }
+
+  private startPour(pointerId: number, x: number, z: number): void {
+    // The first grain comes out on the next step.
+    this.pour = { pointerId, x, z, acc: 1 - POUR.rate * FIXED_DT, ticked: false }
+    this.pourStats.holds++
+    this.applyModeToControls()
+    if (this.sand.full) this.pourCapped()
+  }
+
+  private endPour(): void {
+    const p = this.pour
+    if (!p) return
+    this.pour = null
+    try {
+      if (this.canvas.hasPointerCapture(p.pointerId)) this.canvas.releasePointerCapture(p.pointerId)
+    } catch {
+      /* pointer already gone */
+    }
+    this.applyModeToControls()
+  }
+
+  /** The pool is full: pouring stops, with one soft tick per hold. Settled sand stays. */
+  private pourCapped(): void {
+    const p = this.pour
+    if (!p || p.ticked) return
+    p.ticked = true
+    this.pourStats.fullTicks++
+    this.audio?.pourFull()
+    haptics.tick()
+  }
+
+  /**
+   * ~200 grains a second from a spout above the surface under the finger (the highest
+   * settled sand or body top in a small column; mirrored when gravity points up). The
+   * grains start with a gentle push along "down", so Zero-G pours still land.
+   */
+  private emitPour(): void {
+    const p = this.pour!
+    const sim = this.sand
+    p.acc += POUR.rate * FIXED_DT
+    const n = Math.floor(p.acc)
+    if (n <= 0) return
+    p.acc -= n
+    if (sim.full) {
+      this.pourStats.refused += n
+      this.pourCapped()
+      return
+    }
+    const up = this.gravitySign < 0 ? 1 : -1
+    const r = SAND.radius
+    const col2 = POUR.column * POUR.column
+    let surf = up > 0 ? 0 : ARENA.height
+    const { px, py, pz, state } = sim
+    for (let i = 0, hi = sim.highWater; i < hi; i++) {
+      if (state[i] !== ASLEEP) continue
+      const dx = px[i] - p.x
+      const dz = pz[i] - p.z
+      if (dx * dx + dz * dz > col2) continue
+      surf = up > 0 ? Math.max(surf, py[i] + r) : Math.min(surf, py[i] - r)
+    }
+    for (let k = 0; k < sim.nBodies; k++) {
+      const b = sim.bodies[k]
+      if (p.x < b.minX - POUR.column || p.x > b.maxX + POUR.column || p.z < b.minZ - POUR.column || p.z > b.maxZ + POUR.column) continue
+      surf = up > 0 ? Math.max(surf, b.maxY) : Math.min(surf, b.minY)
+    }
+    const lo = r + 0.05
+    const top = ARENA.height - r - 0.05
+    const y0 = THREE.MathUtils.clamp(surf + up * POUR.height, lo, top)
+    const mx = ARENA.halfX - r
+    const mz = ARENA.halfZ - r
+    for (let k = 0; k < n; k++) {
+      const a = Math.random() * Math.PI * 2
+      const d = POUR.spread * Math.sqrt(Math.random())
+      const x = THREE.MathUtils.clamp(p.x + Math.cos(a) * d, -mx, mx)
+      const z = THREE.MathUtils.clamp(p.z + Math.sin(a) * d, -mz, mz)
+      // Grains made in the same step start a diameter apart along the stream.
+      const y = THREE.MathUtils.clamp(y0 + up * k * 2.2 * r, lo, top)
+      if (sim.spawn(x, y, z, 0, -up * POUR.speed, 0) < 0) {
+        this.pourStats.refused += n - k
+        this.pourCapped()
+        return
+      }
+      this.pourStats.emitted++
+    }
+  }
+
   getTemp(id: number): number | null {
     return this.alive.find((b) => b.id === id)?.temp ?? null
   }
@@ -3926,6 +4480,7 @@ export class PhysicsEngine {
     let fx = this.impactRings.update(dt)
     fx = this.explosions.update(dt) || fx
     if (this.fireFx.needsDraw) fx = true
+    if (this.sand.awake > 0 && !this.frozen) fx = true
     if (this.singularity) {
       this.singularityFx.update(dt, time)
       fx = true
@@ -4198,6 +4753,9 @@ export class PhysicsEngine {
     // 9b. Fire particles run on the same simulation clock (so Freeze pauses them).
     if (!this.frozen) this.stepFireFx()
 
+    // 9c. Sand (and the Pour tool's spout), on the same clock, after the bodies moved.
+    if (!this.frozen) this.stepSand()
+
     // 10. Puzzle: decide the shot (once).
     if (this.puzzle) this.evaluatePuzzle()
 
@@ -4322,6 +4880,8 @@ export class PhysicsEngine {
     // Fire particles: flames follow their bodies' interpolated positions. Written on
     // every render, so photos include them.
     this.fireFx.render(alpha)
+    // Sand grains: awake ones interpolated, settled ones written once.
+    this.sandFx.render(alpha)
 
     if (animating) this.shadowDirty = true
     this.animating = animating
@@ -4535,7 +5095,7 @@ export class PhysicsEngine {
   private onPointerDown = (e: PointerEvent): void => {
     const othersDown = this.activePointers.size > 0
     this.activePointers.add(e.pointerId)
-    if (this.drag || this.slice || this.singularityGesture || this.launch || this.torchPointer !== null || othersDown) return
+    if (this.drag || this.slice || this.singularityGesture || this.launch || this.torchPointer !== null || this.pour || othersDown) return
     if (e.pointerType === 'mouse' && e.button !== 0) return
     // Frozen: every touch belongs to the camera.
     if (this.frozen) return
@@ -4601,6 +5161,13 @@ export class PhysicsEngine {
       this.applyTorch(hit.obj)
       return
     }
+    if (this.mode === 'pour') {
+      // Hold to pour at the ground-plane point under the finger (orbit is off meanwhile).
+      if (!this.pourPoint(e.clientX, e.clientY, _v3)) return
+      this.claimPointer(e)
+      this.startPour(e.pointerId, _v3.x, _v3.z)
+      return
+    }
     if (this.mode !== 'interact') return
 
     const hit = this.pick(e.clientX, e.clientY)
@@ -4628,6 +5195,15 @@ export class PhysicsEngine {
       e.stopImmediatePropagation()
       const last = samples[samples.length - 1]
       this.updateLaunch(last.clientX, last.clientY)
+      return
+    }
+    if (this.pour && e.pointerId === this.pour.pointerId) {
+      e.stopImmediatePropagation()
+      const last = samples[samples.length - 1]
+      if (this.pourPoint(last.clientX, last.clientY, _v3)) {
+        this.pour.x = _v3.x
+        this.pour.z = _v3.z
+      }
       return
     }
     const g = this.singularityGesture
@@ -4676,6 +5252,11 @@ export class PhysicsEngine {
     if (this.torchPointer === e.pointerId) {
       e.stopImmediatePropagation()
       this.endTorch()
+      return
+    }
+    if (this.pour && this.pour.pointerId === e.pointerId) {
+      e.stopImmediatePropagation()
+      this.endPour()
     }
   }
 
@@ -4712,6 +5293,9 @@ export class PhysicsEngine {
     } else if (this.torchPointer === e.pointerId) {
       this.activePointers.delete(e.pointerId)
       this.endTorch()
+    } else if (this.pour && this.pour.pointerId === e.pointerId) {
+      this.activePointers.delete(e.pointerId)
+      this.endPour()
     }
   }
 
@@ -4721,7 +5305,8 @@ export class PhysicsEngine {
       e.pointerId === this.slice?.pointerId ||
       e.pointerId === this.singularityGesture?.pointerId ||
       e.pointerId === this.launch?.pointerId ||
-      e.pointerId === this.torchPointer
+      e.pointerId === this.torchPointer ||
+      e.pointerId === this.pour?.pointerId
     if (!owned) this.activePointers.delete(e.pointerId)
   }
 
@@ -4741,7 +5326,8 @@ export class PhysicsEngine {
     this.controls.mouseButtons.LEFT = camera ? THREE.MOUSE.ROTATE : null
     this.controls.mouseButtons.RIGHT = THREE.MOUSE.ROTATE
     // Camera interference safeguard: no orbiting while any tool owns the finger.
-    this.controls.enabled = !this.drag && !this.slice && !this.singularityGesture && !this.launch && this.torchPointer === null
+    this.controls.enabled =
+      !this.drag && !this.slice && !this.singularityGesture && !this.launch && this.torchPointer === null && this.pour === null
   }
 
   private onControlsChange = (): void => {

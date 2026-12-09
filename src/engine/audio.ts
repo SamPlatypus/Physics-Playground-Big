@@ -48,6 +48,7 @@ type VoiceKind =
   | 'melt'
   | 'whoosh'
   | 'fizz'
+  | 'pour'
 
 interface Voice {
   id: number
@@ -479,6 +480,26 @@ export class AudioManager {
     this.source(v, lfo, t, t + 0.3)
   }
 
+  /** Pouring hit the 2000-grain pool: one soft tick (a quiet, short click). Nothing is recycled. */
+  pourFull(): void {
+    this.pourCues.full++
+    const v = this.voice('pour')
+    this.record({ kind: 'pour', value: 1, voiced: !!v, freq: 1400 })
+    if (!v || !this.ctx) return
+    this.pourCues.fullVoiced++
+    const ctx = this.ctx
+    const t = ctx.currentTime
+    v.gain.gain.setValueAtTime(0.0008, t)
+    v.gain.gain.exponentialRampToValueAtTime(0.16, t + 0.004)
+    v.gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.06)
+    const osc = ctx.createOscillator()
+    osc.type = 'triangle'
+    osc.frequency.setValueAtTime(1400, t)
+    osc.frequency.exponentialRampToValueAtTime(900, t + 0.05)
+    osc.connect(v.gain)
+    this.source(v, osc, t, t + 0.07)
+  }
+
   /**
    * How many bodies are burning (the engine reports it on every change and fire tick).
    * The crackle loop's gain follows CRACKLE_GAIN·√n: it fades in with the first fire,
@@ -692,6 +713,8 @@ export class AudioManager {
    * whooshLimited the whooshes skipped by the 4-a-second limit.
    */
   readonly fireCues = { whoosh: 0, whooshVoiced: 0, whooshLimited: 0, fizz: 0, fizzVoiced: 0, crackleStarts: 0, crackleStops: 0 }
+  /** Pour-at-cap ticks (diagnostics): `full` cues asked for, `fullVoiced` the ones that made a sound. */
+  readonly pourCues = { full: 0, fullVoiced: 0 }
   /** When the most recent whooshes played (s, audio clock): the 4-a-second window. */
   readonly whooshTimes: number[] = []
 

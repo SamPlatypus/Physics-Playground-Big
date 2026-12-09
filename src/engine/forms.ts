@@ -213,6 +213,21 @@ function scaledHull(type: FormType, sx: number, sy: number, sz: number): Float32
   return out
 }
 
+/** The collider's hull points for a hull form (shard, hemisphere, halfcyl), else null. */
+export function formHullPoints(f: Form): Float32Array | null {
+  const { x, y, z } = f.d
+  switch (f.type) {
+    case 'shard':
+      return scaledHull('shard', x, y, z)
+    case 'hemisphere':
+      return scaledHull('hemisphere', x, x, x)
+    case 'halfcyl':
+      return scaledHull('halfcyl', x, y, x)
+    default:
+      return null
+  }
+}
+
 export function createColliderDesc(R: typeof RAPIER, f: Form): RAPIER.ColliderDesc {
   const { x, y, z } = f.d
   switch (f.type) {

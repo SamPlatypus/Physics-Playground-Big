@@ -37,6 +37,8 @@ export interface Theme {
   /** UI accent colours (drive the Tailwind `neon` tokens). */
   accent: string
   accentSoft: string
+  /** Sand grains (the Pour tool); each grain varies a little around it. */
+  sand: string
 }
 
 export const THEMES: Record<ThemeId, Theme> = {
@@ -69,6 +71,7 @@ export const THEMES: Record<ThemeId, Theme> = {
     shapes: ['#f5c400', '#ff6a13', '#9ea3a8', '#4f6d8a', '#d94e1f', '#e8e2d0', '#6f7378', '#c79a3b'],
     accent: '#ffc21a',
     accentSoft: '#ffe28a',
+    sand: '#c9a46a',
   },
   neon: {
     id: 'neon',
@@ -99,6 +102,7 @@ export const THEMES: Record<ThemeId, Theme> = {
     shapes: ['#ff2bd6', '#2de2ff', '#b6ff2e', '#9b5cff', '#ff7a2f', '#ffe14d', '#3dffb1', '#ff4f7a'],
     accent: '#ff3ddc',
     accentSoft: '#ffa8f0',
+    sand: '#f0a860',
   },
   pastel: {
     id: 'pastel',
@@ -129,6 +133,7 @@ export const THEMES: Record<ThemeId, Theme> = {
     shapes: ['#d9785d', '#9cb59a', '#f2b49b', '#9ec5e0', '#f1d58a', '#b9a7d6', '#c9a27e', '#e8a0a8'],
     accent: '#e07a5f',
     accentSoft: '#f4c3b2',
+    sand: '#e2bf92',
   },
   blueprint: {
     id: 'blueprint',
@@ -159,6 +164,7 @@ export const THEMES: Record<ThemeId, Theme> = {
     shapes: ['#ffffff', '#cfe3ff', '#9cc3ff', '#6fa4ef', '#e8f1ff', '#b4cff5', '#86b0e8', '#dde9fb'],
     accent: '#9cc3ff',
     accentSoft: '#e1edff',
+    sand: '#d9c79a',
   },
 }
 

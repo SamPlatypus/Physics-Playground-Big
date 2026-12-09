@@ -4,8 +4,8 @@ import { ELEMENTS, type ElementId } from './elements'
 export type ShapeKind = 'cube' | 'sphere' | 'cylinder' | 'nitro'
 /** Physical "personality" class; sliced halves keep their parent's, fracture debris are 'shard'. */
 export type MaterialClass = ShapeKind | 'shard' | 'launcher'
-/** Touch tool. The Torch (sandbox only) is armed from the Tools drawer, not the deck. */
-export type InteractionMode = 'interact' | 'camera' | 'slice' | 'torch'
+/** Touch tool. The Torch and Pour (sandbox only) are armed from the Tools drawer, not the deck. */
+export type InteractionMode = 'interact' | 'camera' | 'slice' | 'torch' | 'pour'
 export type SingularityType = 'blackhole' | 'repulsor'
 
 /** Hard ceiling on live rigid bodies (debris included). Past it, the oldest resting debris is recycled first. */

@@ -7,6 +7,7 @@ import {
   Flame,
   Globe,
   Hand,
+  Hourglass,
   Orbit,
   Rotate3d,
   Slice,
@@ -148,9 +149,11 @@ export function ControlDeck({
 
   const drawerButton = ({ id, label, aria, Icon }: (typeof DRAWERS)[number], tall = false) => {
     const open = drawer === id
-    // The Torch lives in the Tools drawer: while it is the touch tool, that button wears a flame.
+    // The Torch and Pour live in the Tools drawer: while one is the touch tool, that
+    // button wears its icon (a flame, an hourglass).
     const torch = id === 'tools' && mode === 'torch'
-    const ToolIcon = torch ? Flame : Icon
+    const pour = id === 'tools' && mode === 'pour'
+    const ToolIcon = torch ? Flame : pour ? Hourglass : Icon
     return (
       <TapButton
         key={id}
@@ -159,8 +162,9 @@ export function ControlDeck({
         aria-controls="settings-drawer"
         aria-label={aria}
         data-torch={torch || undefined}
+        data-pour={pour || undefined}
         className={`flex ${tall ? 'h-[60px] [@media(max-height:500px)]:h-12' : 'h-12'} w-11 shrink-0 flex-col items-center justify-center gap-0.5 rounded-2xl border transition-colors active:scale-95 ${
-          open ? 'border-neon/50 bg-neon/15 text-neon' : torch ? 'border-amber/55 bg-amber/12 text-amber' : 'border-white/5 bg-panel-2/80 text-ink'
+          open ? 'border-neon/50 bg-neon/15 text-neon' : torch || pour ? 'border-amber/55 bg-amber/12 text-amber' : 'border-white/5 bg-panel-2/80 text-ink'
         }`}
       >
         <ToolIcon className="size-4" strokeWidth={1.9} />

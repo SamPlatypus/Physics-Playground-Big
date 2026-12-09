@@ -6,9 +6,12 @@ import {
   CircleOff,
   Disc3,
   Download,
+  Droplet,
   Earth,
   Flame,
+  FlaskConical,
   Hammer,
+  Hourglass,
   Lock,
   Moon,
   Mountain,
@@ -62,6 +65,9 @@ interface Props {
   /** The Torch is the touch tool (sandbox only; it can't be armed while frozen). */
   torch: boolean
   onTorch: (on: boolean) => void
+  /** Pour is the touch tool (sandbox only; it can't be armed while frozen). Sand is the only material so far. */
+  pour: boolean
+  onPour: (on: boolean) => void
   slots: (SlotMeta | null)[]
   onSave: (slot: number) => void
   onLoad: (slot: number) => void
@@ -96,6 +102,13 @@ const GRAVITY_ICONS: Record<GravityId, LucideIcon> = {
 
 const ACTIVE = 'border-neon/60 bg-neon/15 text-neon shadow-[0_0_18px_-6px_var(--color-neon)]'
 const IDLE = 'border-white/6 bg-panel-2/70 text-ink'
+
+/** Pour materials: only Sand pours for now; Water and Acid are shown, disabled. */
+const POUR_MATERIALS: { id: 'sand' | 'water' | 'acid'; label: string; Icon: LucideIcon; ready: boolean }[] = [
+  { id: 'sand', label: 'Sand', Icon: Hourglass, ready: true },
+  { id: 'water', label: 'Water', Icon: Droplet, ready: false },
+  { id: 'acid', label: 'Acid', Icon: FlaskConical, ready: false },
+]
 
 function formatG(value: number): string {
   if (value === 0) return '0.00'
@@ -366,6 +379,42 @@ function ToolsPanel(p: Props) {
               <Flame className="size-4 shrink-0" /> <span className="truncate">{p.torch ? 'Torch on' : 'Torch'}</span>
             </TapButton>
             {snapshot}
+          </div>
+          <div className="mt-3.5">
+            <SectionHeader title="Pour" aside={p.frozen ? 'Unfreeze to use it' : 'Hold on the arena · 2000 grains'} />
+          </div>
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <TapButton
+              role="switch"
+              aria-checked={p.pour}
+              aria-label="Pour"
+              disabled={p.frozen}
+              onTap={() => p.onPour(!p.pour)}
+              data-testid="pour-toggle"
+              className={`flex h-12 min-w-0 items-center justify-center gap-1.5 rounded-xl border px-1 text-xs font-bold tracking-[0.12em] uppercase transition-colors active:scale-[0.98] disabled:opacity-45 ${
+                p.pour ? 'border-amber/60 bg-amber/15 text-amber shadow-[0_0_18px_-6px_var(--color-amber)]' : IDLE
+              }`}
+            >
+              <Hourglass className="size-4 shrink-0" /> <span className="truncate">{p.pour ? 'Pouring' : 'Pour'}</span>
+            </TapButton>
+            <div role="radiogroup" aria-label="Pour material" className="grid min-w-0 grid-cols-3 gap-1">
+              {POUR_MATERIALS.map(({ id, label, Icon, ready }) => (
+                <TapButton
+                  key={id}
+                  role="radio"
+                  aria-checked={id === 'sand'}
+                  aria-label={ready ? label : `${label} (coming soon)`}
+                  disabled={!ready}
+                  onTap={() => undefined}
+                  data-testid={`pour-material-${id}`}
+                  className={`flex h-12 min-w-0 flex-col items-center justify-center gap-0.5 rounded-lg border text-[9px] font-bold tracking-[0.04em] uppercase disabled:opacity-40 ${
+                    id === 'sand' ? 'border-amber/45 bg-amber/10 text-amber' : 'border-white/6 bg-panel-2/60 text-ink-dim'
+                  }`}
+                >
+                  <Icon className="size-3.5" /> <span className="max-w-full truncate">{label}</span>
+                </TapButton>
+              ))}
+            </div>
           </div>
         </>
       )}
