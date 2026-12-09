@@ -12,7 +12,8 @@
     "test:unit": "node --test scripts/heat.test.mjs scripts/fire.test.mjs scripts/sand.test.mjs",
     "test:touch": "node scripts/touch-test.cjs",
     "test": "npm run test:unit && npm run test:touch",
-    "icons": "node scripts/generate-icons.mjs"
+    "icons": "node scripts/generate-icons.mjs",
+    "build:kernel": "node scripts/build-sand-kernel.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",

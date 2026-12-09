@@ -288,6 +288,8 @@ Sand is a particle system of its own, separate from the Rapier bodies: grains po
   4. Velocity is the step's displacement over dt. A correction may only speed a grain up to its own speed, the speed of a body carrying it, or 1 m/s, so a deep overlap untangles without flinging grains about.
 
   Between grains, the upper grain (along gravity) takes more of each correction ("mass scaling"), so a pile carries its weight down to the floor within a couple of passes. Grain-on-grain Coulomb friction is μ = 0.23; against the arena and bodies it is 0.7.
+
+  The two hot loops, gathering the pairs (step 2) and the grain-pair pass of step 3, run in a small WebAssembly kernel (`src/engine/sandKernel.c`, about 2 KB compiled). Everything else stays in TypeScript. See the notes below.
 - **Grain ↔ body.** A grain near a body is tested in the body's local frame at its current pose. If the signed distance d is below the radius r:
   1. Move the grain out along the contact normal by r − d.
   2. Take v_rel = v_grain − v_body at that point (linear + ω × r) and remove its inward normal part (restitution 0).
@@ -337,6 +339,12 @@ Notes from building it:
 - **A contact bug the tests found.** A grain hitting the floor or a body at speed used to be put back where its step had started, stopping it up to a step's travel short of the surface. A lone grain could then hover up to g·dt² ≈ 2.7 mm above the floor. Now the grain ends on the surface and only the inward part of its velocity is removed, as the contact rule says.
 - **The arena is closed** (floor, walls and a ceiling), so sand can't fall off an edge. A grain that ends a step more than 0.5 m outside the arena, or non-finite, is removed and its slot returns to the pool. This is a safety net, covered by the unit tests; play doesn't reach it.
 - **Grain friction 0.23, body friction 0.7.** Equal spheres that can't roll lock into pockets, so a low grain friction already gives the 30–40° angle. At 0.23, simulated piles stand at 31–39°, median 35°; 0.25 reached 40.3°.
+- **The WebAssembly kernel.** In plain TypeScript the awake 2000-grain step took 1.33–1.53 ms in the test browser, depending on the host, too close to the 1.5 ms budget: a run of the full suite failed it once at 1.58 ms, with the main page still animating next to it. Almost all of that time is in two loops: gathering the pairs (about 28 000 candidates a step, 6000 of them close enough to keep) and the grain-pair pass over those 6000. Tuning them in TypeScript (other memory layouts, Verlet lists, single precision, specialised loops) gained under 5%. So they moved, unchanged, into C compiled to WebAssembly:
+  - `src/engine/sandKernel.c` is the source. `npm run build:kernel` (`scripts/build-sand-kernel.mjs`) compiles it with clang (`--target=wasm32 -O3`, no libc) and writes the binary as base64 into `src/engine/sandKernel.ts`, which is committed, so building the app needs no clang.
+  - Each `SandSim` instantiates the module synchronously when it is made. The sand's working arrays live in the kernel's memory and TypeScript reads and writes them as typed-array views, so nothing is copied across.
+  - The kernel does exactly the same arithmetic in the same order, so it gives bit-for-bit the same grains as the TypeScript loops did, and every pile, angle and settle time above still holds. The step went from about 1.42 to 1.19 ms in Node, and from 1.49–1.53 to 1.21–1.36 ms in the test browser.
+  - Tried and dropped: visiting the grain pairs as four interleaved streams. Neighbouring pairs nearly always share a grain, so each correction waits for the last; pairs a quarter of the list apart rarely do. That ran the step at about 1.04 ms, and piles still stood at 32–39° and slept within 9.8 s. But the changed order left more slow grains after a disturbance: over 600 quakes, 16 took more than 3 s for the last grain to sleep and one more than 4 s, against 10 and none in gather order. A further unseeded run stayed awake for 8 s. The browser checks caught it too (a quake tail of 8 s, and a held-awake heap that didn't sleep within 15 s).
+  - `tsconfig.json` now sets `allowImportingTsExtensions`, so the sand imports the kernel as `./sandKernel.ts` and the Node unit tests can load it directly.
 - **Known limit: settling after a Tremor.** A quake loosens the whole pile. It is asleep again about 2 s after the quake ends, but in roughly 3% of quakes one or two grains slip or creep until 3–3.5 s. A block driven straight through a pile, rather than past it, settles in 2–2.7 s, up to about 3 s. Local disturbances (dragging past a pile, carrying sand, a shatter, a gravity change) settle well within 3 s.
 
 ## Performance
@@ -353,10 +361,10 @@ Physics cost was measured by stepping the real engine with rendering paused, on 
 | One heat tick: 150 bodies, all hot, 160–190 touching pairs | 0.04–0.07 / 0.1–0.2 / 0.3 ms |
 | A 40-block wood pile burning out (about 35 blocks burn, up to ~130 bodies with embers), 60 s | 0.15–0.25 / 1.3–2.3 / 2.5–4.5 ms |
 | The same pile with fire particles (the pool at its 200 cap) | 0.20–0.28 / 1.9–3.3 / 2.6–5.4 ms |
-| Sand step alone: 2000 grains all awake (a poured heap held awake, about 2700 contacts) | 1.23–1.35 / 1.4–1.9 / 2.1–3.3 ms |
+| Sand step alone: 2000 grains all awake (a poured heap held awake, about 2700 contacts) | 1.21–1.36 / 1.4–1.6 / 2.1–3.6 ms |
 | Sand step alone: the same 2000 grains settled and asleep | under 0.01 ms |
 
-The sand numbers are the engine's own per-step sand timings, taken in the headless test browser on the same machine (budget: 1.5 ms average and 3 ms p95 awake, 0.2 ms settled). The sand adds exactly one draw call, and none when there is no sand.
+The sand numbers are the engine's own per-step sand timings, taken in the headless test browser on the same machine (budget: 1.5 ms average and 3 ms p95 awake, 0.2 ms settled). The awake figure is the median of three 400-step blocks. Before the WebAssembly kernel it was 1.33–1.53 ms, depending on the host. The sand adds exactly one draw call, and none when there is no sand.
 
 A heat tick runs once every 6 physics steps, so it adds well under 0.01 ms per step on average. Walking Rapier's contact manifolds directly cost about 0.35 ms per tick, with garbage-collection spikes from the WASM wrappers; the event-driven contact sets replaced that.
 
@@ -382,6 +390,8 @@ src/
     fireFx.ts             fire particles: one pool of 200 flames / sparks / smoke, one draw call
     sand.ts               sand: a 2000-grain pool, position-based solver, spatial hash, body
                           distance functions (incl. sliced halves and shard hulls), sleep / wake
+    sandKernel.c          the sand's two hot loops (pair gathering, the grain-pair pass) in C
+    sandKernel.ts         generated: sandKernel.c compiled to WebAssembly, as base64
     sandFx.ts             sand rendering: one instanced mesh, themed colour
     nitro.ts              canvas-drawn hazard texture + pulsing emissive core
     audio.ts              procedural Web Audio: voices, LRU polyphony, compressor, drones, fire
@@ -409,6 +419,8 @@ scripts/
   fire.test.mjs           unit tests for the pure fire rules (node --test)
   sand.test.mjs           unit tests for the sand core (node --test)
   touch-sand.cjs          the sand part of the touch test, in a page of its own
+  build-sand-kernel.mjs   `npm run build:kernel`: compiles sandKernel.c (clang, wasm32) into
+                          sandKernel.ts
   generate-icons.mjs      renders public/favicon.svg into the PWA PNG icons
 ```
 
@@ -589,7 +601,7 @@ Like the heat checks, these step the engine with `debugAdvance()` inside a singl
   - With Destructible on, they crumble into embers when their time runs out.
   - With 24 burning, slicing one keeps the first half burning and the second charred, unpinned and cooling, with the count staying at 24.
   - Halves of unburned wood stay flammable.
-- **7. Loop test:** a block is lit in a dense 40-block wood pile (built with Destructible off, then switched on), then 60 s of simulation run. No body burns twice, never more than 24 burn at once, the fire goes out (in about 25 s), bodies stay at or under 150, no ignition event is ever on debris, and the physics step p95 stays under 16.7 ms. The step timings are printed as a `BENCH fire pile:` line.
+- **7. Loop test:** a block is lit in a dense 40-block wood pile (built with Destructible off, then switched on), then 60 s of simulation run. How the dropped pile settles varies from run to run (33–49 contacts seen), and a loose one can leave blocks the fire can't reach, so the pile must have at least 35 contacts; otherwise it is rebuilt with the next seed, up to three times. No body burns twice, never more than 24 burn at once, the fire goes out (in about 25 s), bodies stay at or under 150, no ignition event is ever on debris, and the physics step p95 stays under 16.7 ms. The step timings are printed as a `BENCH fire pile:` line.
 - **8. Destructible off:** the block chars in place at 6 s, with no embers and no crumble. It stays dark, unpinned and cooling, can't relight against its burning neighbour, and a Torch tap is ignored.
 - **Looks:** across all four themes, twice round:
   - Burning wood reads warm orange, charred wood dark, and plain wood in between, on rendered pixels.
@@ -633,14 +645,14 @@ Test 1 (sliced burning wood) is listed with the 4A-2a slice checks above. Partic
   - Lighting 24 blocks then gives all 144 flames, by replacing the remaining 110 smoke and then 34 sparks.
   - With only flames and sparks left, new sparks are dropped. The 144 flames outlive every spark, and no flame is ever dropped.
 - **4. Freeze, Clear, Puzzle:** frozen for 0.8 s of real time plus forced stepping, the particle clock and every particle's age stand still while still drawn; 0.2 s after unfreezing the clock has moved 0.2 s. A real tap on Clear All leaves no particles and nothing drawn. Entering Puzzle mode removes them too, and the L1 scripted shot still wins with no particle and no crackle.
-- **5. Smoke:** every ember of a burn-out crumble that expires leaves one 4-particle puff (4 embers → 4 puffs, 16 particles). A zero-fragment crumble at the body cap leaves one 8-particle puff.
+- **5. Smoke:** every ember of a burn-out crumble that expires leaves one 4-particle puff (4 embers → 4 puffs, 16 particles). A zero-fragment crumble at the body cap leaves one 8-particle puff. The cap is filled with columns of cubes and upright cylinders; spheres stacked on spheres could roll off later and break, leaving the count one short.
 - **6. Crackle:** the target gain is 0.07 with one fire and 0.14 with four (exactly √4 : √1), and the live gain matches within 6%. Freeze fades it out (live gain 0 within 0.8 s), and unfreezing brings it back to 0.14. When the last fire chars, it is still fading 0.1 s later and silent and torn down 0.8 s later: two starts and two stops in all. Clear All and Puzzle entry each stop it.
 - **7. Whoosh limit:** a 5 × 5 block of touching wood is lit at the centre and spreads in real time. Every ignition asks for a whoosh, some are skipped, and no 1-second window holds more than 4 (typically 24 ignitions → 9 whooshes).
 - **8. Fizz:** with 24 burning, a Torch tap on a 25th block reports `capped`, plays one voiced fizz, makes no whoosh and lights nothing.
 - **9. Ignition haptic:** five Torch ignitions at once give one 15 ms buzz, and one more 600 ms later gives a second. During the real-time spread (7), the buzzes are at least 500 ms apart. The fizz requests no buzz.
 - **10. Mute:** a real tap on Mute cuts the crackle (live gain 0, master 0). 18 more ignitions count their whooshes but voice none, and a fizz at the cap is counted but not voiced. Unmuting brings the crackle back at the 24-fire level.
 - **11. Photo:** six burning blocks, frozen, photographed with the particles shown, hidden and shown again. Hiding them changes a patch of mostly warm pixels; the two shown photos match exactly.
-- **12. Loop test with particles:** the 4A-2a pile (7) again, with particles on. It is timed in 1-second slices, with interleaved frames with and without particles after every 5 s.
+- **12. Loop test with particles:** the 4A-2a pile (7) again, with the same density check, and particles on. It is timed in 1-second slices, with interleaved frames with and without particles after every 5 s.
   - Every 4A-2a loop assertion holds.
   - The pool peaks at 200 and drops sparks and smoke, never a flame, and every burning body has exactly 6 flames at every sample.
   - The physics step p95, particles included, stays under 16.7 ms.
@@ -683,7 +695,7 @@ The sand checks live in `scripts/touch-sand.cjs` and run in a fresh page of thei
   - Each theme sets its own sand colour, and the shader program count doesn't change.
   - A frozen photo changes over 500 pixels when the grains are hidden, and two photos with them shown match.
 - **17. Benchmarks:**
-  - A poured 2000-grain heap held awake (sleep switched off): over 400 steps the sand step averages at most 1.5 ms, p95 at most 3 ms.
+  - A poured 2000-grain heap held awake (sleep switched off) is timed over three blocks of 400 steps. The median block must average at most 1.5 ms, with p95 at most 3 ms. The main touch-test page is parked on `about:blank` before the sand section starts, so nothing else animates while the sand is timed.
   - The same heap asleep averages at most 0.2 ms.
   - It prints a `BENCH sand step:` line.
 - **18. Errors:** no page errors or warnings during the sand checks, and every position stays finite throughout (checked in 4, 6, 7, 8, 9, 10, 11 and 12).

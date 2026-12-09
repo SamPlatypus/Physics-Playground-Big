@@ -19,9 +19,37 @@
  *  - Sleep: a grain that moved slower than SAND.sleepSpeed for SAND.sleepSteps
  *    consecutive steps sleeps (skips integration, stays a fixed obstacle). Wake rules:
  *    moving bodies, removed or shrunk bodies, fast or drifting neighbours, global events.
+ *  - The two hottest loops (gathering the contact pairs, the pair pass) run in a small
+ *    WebAssembly kernel (sandKernel.c, built by scripts/build-sand-kernel.mjs) on the
+ *    same arrays, which live in the kernel's memory; everything else is TypeScript.
  *
  * Pure: no three.js, no DOM. Typed arrays throughout; nothing allocates per step.
  */
+
+import { SAND_KERNEL_WASM } from './sandKernel.ts'
+
+/** The kernel's exports (see sandKernel.c). Addresses are byte offsets into its memory. */
+interface SandKernel {
+  memory: WebAssembly.Memory
+  __heap_base: WebAssembly.Global
+  sand_gather(
+    qx: number, qy: number, qz: number, qox: number, qoy: number, qoz: number,
+    qst: number, kKey: number, cStart: number, cEnd: number, rows: number, kAct: number,
+    nLive: number, nAct: number, pairA: number, pairB: number, pairW: number, cap: number,
+    reach2: number, d0: number, hScale: number, massSpread: number, upX: number, upY: number, upZ: number,
+  ): number
+  sand_solve_pairs(
+    qx: number, qy: number, qz: number, qox: number, qoy: number, qoz: number, qst: number,
+    pairA: number, pairB: number, pairW: number, nPairs: number, apart: number, d0: number, mu: number,
+  ): void
+}
+
+/** Compiled once (2 KB, synchronously); every SandSim gets its own instance and memory. */
+let kernelModule: WebAssembly.Module | null = null
+function newKernel(): SandKernel {
+  if (!kernelModule) kernelModule = new WebAssembly.Module(Uint8Array.from(atob(SAND_KERNEL_WASM), (c) => c.charCodeAt(0)))
+  return new WebAssembly.Instance(kernelModule).exports as unknown as SandKernel
+}
 
 export const SAND = {
   cap: 2000,
@@ -248,10 +276,9 @@ export class SandSim {
   /** Particles flagged to wake their neighbours at the next step. */
   private pendingFast = 0
 
-  // Contact pairs (i, j, share of the correction i takes) gathered once per step.
-  private pairA: Int32Array
-  private pairB: Int32Array
-  private pairW: Float32Array
+  // Contact pairs (i, j, share of the correction i takes) gathered once per step, in
+  // the kernel's memory (lay.pairA, pairB, pairW): room for pairCap of them.
+  private pairCap = 0
   private nPairs = 0
   // Particle ↔ body candidates (i, body index).
   private bcA: Int32Array
@@ -260,25 +287,33 @@ export class SandSim {
   // Packed, cell-sorted copy of the live particles for the solve (k = packed index).
   private kSlot: Int32Array
   private kTmp: Int32Array
-  private readonly kKey: Int32Array
+  private kKey!: Int32Array
   /** Awake packed particles this step. */
-  private readonly kAct: Int32Array
+  private kAct!: Int32Array
   private nAct = 0
   private nLive = 0
   private readonly keyOfSlot: Int32Array
   private readonly radix = new Int32Array(1024)
   /** Per hash cell: first packed index (−1: empty) and one past the last. */
-  private readonly cStart: Int32Array
-  private readonly cEnd: Int32Array
+  private cStart!: Int32Array
+  private cEnd!: Int32Array
   /** Offsets of the nine (dy, dz) rows around a cell. */
-  private readonly rows: Int32Array
-  private readonly qx: Float64Array
-  private readonly qy: Float64Array
-  private readonly qz: Float64Array
-  private readonly qox: Float64Array
-  private readonly qoy: Float64Array
-  private readonly qoz: Float64Array
-  private readonly qst: Uint8Array
+  private rows!: Int32Array
+  private qx!: Float64Array
+  private qy!: Float64Array
+  private qz!: Float64Array
+  private qox!: Float64Array
+  private qoy!: Float64Array
+  private qoz!: Float64Array
+  private qst!: Uint8Array
+  /** Per packed index: the 1 mm direction two grains exactly on top of each other part along. */
+  private apart!: Float64Array
+
+  // The kernel, its memory, and where each of the arrays above lives in it (bytes).
+  private readonly kern: SandKernel
+  private readonly cells: number
+  private top: number
+  private readonly lay = { qx: 0, qy: 0, qz: 0, qox: 0, qoy: 0, qoz: 0, qst: 0, apart: 0, kKey: 0, kAct: 0, cStart: 0, cEnd: 0, rows: 0, pairA: 0, pairB: 0, pairW: 0 }
   /** Fastest body point touched this step (velocity limit after the solve). */
   private readonly qcarry: Float32Array
 
@@ -328,18 +363,9 @@ export class SandSim {
     this.ex = f()
     this.ey = f()
     this.ez = f()
-    this.qx = new Float64Array(cap)
-    this.qy = new Float64Array(cap)
-    this.qz = new Float64Array(cap)
-    this.qox = new Float64Array(cap)
-    this.qoy = new Float64Array(cap)
-    this.qoz = new Float64Array(cap)
     this.qcarry = f()
-    this.qst = new Uint8Array(cap)
     this.kSlot = new Int32Array(cap)
     this.kTmp = new Int32Array(cap)
-    this.kKey = new Int32Array(cap)
-    this.kAct = new Int32Array(cap)
     this.keyOfSlot = new Int32Array(cap)
     this.state = new Uint8Array(cap)
     this.calm = new Uint8Array(cap)
@@ -363,18 +389,38 @@ export class SandSim {
     const cells = this.gnx * this.gny * this.gnz
     if (cells >= 1 << 20) throw new Error('sand: arena too large for the hash grid')
     this.head = new Int32Array(cells).fill(-1)
-    this.cStart = new Int32Array(cells).fill(-1)
-    this.cEnd = new Int32Array(cells)
-    this.rows = new Int32Array(9)
+    // The kernel's memory: the packed particles, the cell ranges and the pairs.
+    this.kern = newKernel()
+    this.cells = cells
+    this.top = this.kern.__heap_base.value
+    const L = this.lay
+    L.qx = this.alloc(cap * 8)
+    L.qy = this.alloc(cap * 8)
+    L.qz = this.alloc(cap * 8)
+    L.qox = this.alloc(cap * 8)
+    L.qoy = this.alloc(cap * 8)
+    L.qoz = this.alloc(cap * 8)
+    L.apart = this.alloc(cap * 24)
+    L.qst = this.alloc(cap)
+    L.kKey = this.alloc(cap * 4)
+    L.kAct = this.alloc(cap * 4)
+    L.cStart = this.alloc(cells * 4)
+    L.cEnd = this.alloc(cells * 4)
+    L.rows = this.alloc(9 * 4)
+    this.reservePairs(cap * 8)
+    this.cStart.fill(-1)
     for (let dz = -1, k = 0; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) this.rows[k++] = this.gnx * (dy + this.gny * dz)
+    for (let i = 0; i < cap; i++) {
+      const a = (i * 2.399963) % (Math.PI * 2)
+      this.apart[3 * i] = Math.cos(a) * 1e-3
+      this.apart[3 * i + 1] = 1e-3
+      this.apart[3 * i + 2] = Math.sin(a) * 1e-3
+    }
     this.next = new Int32Array(cap)
     this.cellOf = new Int32Array(cap).fill(-1)
     this.ring = new Int32Array(27)
     let k = 0
     for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) this.ring[k++] = dx + this.gnx * (dy + this.gny * dz)
-    this.pairA = new Int32Array(cap * 8)
-    this.pairB = new Int32Array(cap * 8)
-    this.pairW = new Float32Array(cap * 8)
     this.bcA = new Int32Array(cap * 2)
     this.bcB = new Int32Array(cap * 2)
     this.bgN = Math.ceil((2 * Math.max(arena.halfX, arena.halfZ) + 2) / BODY_CELL)
@@ -397,6 +443,44 @@ export class SandSim {
       bodyChecks: 0,
       steps: 0,
     }
+  }
+
+  /** Room for `bytes` in the kernel's memory (8-byte aligned); its address. */
+  private alloc(bytes: number): number {
+    const at = (this.top + 7) & ~7
+    this.top = at + bytes
+    return at
+  }
+
+  /**
+   * Room for `n` contact pairs (new arrays at the top of the kernel's memory; pairs do
+   * not outlive a step), growing the memory if needed and binding every view afresh
+   * (growing detaches the old ones).
+   */
+  private reservePairs(n: number): void {
+    const L = this.lay
+    this.pairCap = n
+    L.pairA = this.alloc(n * 4)
+    L.pairB = this.alloc(n * 4)
+    L.pairW = this.alloc(n * 4)
+    const mem = this.kern.memory
+    const short = this.top - mem.buffer.byteLength
+    if (short > 0) mem.grow(Math.ceil(short / 65536))
+    const b = mem.buffer
+    const cap = this.cap
+    this.qx = new Float64Array(b, L.qx, cap)
+    this.qy = new Float64Array(b, L.qy, cap)
+    this.qz = new Float64Array(b, L.qz, cap)
+    this.qox = new Float64Array(b, L.qox, cap)
+    this.qoy = new Float64Array(b, L.qoy, cap)
+    this.qoz = new Float64Array(b, L.qoz, cap)
+    this.apart = new Float64Array(b, L.apart, cap * 3)
+    this.qst = new Uint8Array(b, L.qst, cap)
+    this.kKey = new Int32Array(b, L.kKey, cap)
+    this.kAct = new Int32Array(b, L.kAct, cap)
+    this.cStart = new Int32Array(b, L.cStart, this.cells)
+    this.cEnd = new Int32Array(b, L.cEnd, this.cells)
+    this.rows = new Int32Array(b, L.rows, 9)
   }
 
   get count(): number {
@@ -960,125 +1044,26 @@ export class SandSim {
   }
 
   /**
-   * Contact pairs within reach. Each pair stores (i, j, share of the correction i
-   * takes): i is always awake; j may sleep (then i takes all of it); between awake
-   * grains the share goes by height along gravity (mass scaling).
+   * Contact pairs within reach (in the kernel, sand_gather). Each pair stores (i, j,
+   * share of the correction i takes): i is always awake; j may sleep (then i takes all
+   * of it); between awake grains the share goes by height along gravity (mass scaling).
+   * Leftover overlap at the start positions is pre-stabilised as each pair is found.
    *
    * Mostly awake: every grain scans the forward half of its neighbourhood (its own run
    * after itself, then the four rows ahead), visiting each pair once. Mostly asleep:
    * only the awake grains scan, all nine rows.
    */
   private gatherPairs(): void {
+    const L = this.lay
     const reach = 2 * this.radius + SAND.contactMargin
-    const reach2 = reach * reach
-    const d0 = 2 * this.radius
-    const d02 = d0 * d0
-    const { qx, qy, qz, qox, qoy, qoz, qst, kKey, cStart, cEnd, rows, kAct } = this
-    const { upX, upY, upZ } = this
-    // Mass scaling: share 0.5 ± massScaling × (height difference / one diameter).
-    const hScale = 1 / (2 * this.radius)
-    const massSpread = SAND.massScaling
-    let pairA = this.pairA
-    let pairB = this.pairB
-    let pairW = this.pairW
-    let cap = pairA.length
-    let n = 0
-    const half = 2 * this.nAct > this.nLive
-    const outer = half ? this.nLive : this.nAct
-    // rows[] runs (dy, dz) = (−1,−1) (0,−1) (1,−1) (−1,0) (0,0) (1,0) (−1,1) (0,1) (1,1):
-    // own row is 4, the forward rows are 5…8.
-    const r0 = half ? 4 : 0
-    for (let a = 0; a < outer; a++) {
-      const k = half ? a : kAct[a]
-      const sk = qst[k]
-      const key = kKey[k]
-      const xk = qx[k]
-      const yk = qy[k]
-      const zk = qz[k]
-      for (let r = r0; r < 9; r++) {
-        const base = key + rows[r]
-        // The run of cells base − 1 … base + 1 is contiguous in packed order.
-        const s0 = cStart[base - 1]
-        const s1 = cStart[base]
-        const s2 = cStart[base + 1]
-        let start = s0 >= 0 ? s0 : s1 >= 0 ? s1 : s2
-        if (start < 0) continue
-        const end = s2 >= 0 ? cEnd[base + 1] : s1 >= 0 ? cEnd[base] : cEnd[base - 1]
-        if (half && r === 4) start = k + 1
-        for (let j = start; j < end; j++) {
-          const sj = qst[j]
-          if (half) {
-            if (sk !== AWAKE && sj !== AWAKE) continue
-          } else if (j === k || (sj === AWAKE && j < k)) continue // awake pairs once
-          const dx = xk - qx[j]
-          const dy = yk - qy[j]
-          const dz = zk - qz[j]
-          if (dx * dx + dy * dy + dz * dz >= reach2) continue
-          if (n >= cap) {
-            this.growPairs()
-            pairA = this.pairA
-            pairB = this.pairB
-            pairW = this.pairW
-            cap = pairA.length
-          }
-          let i = k
-          let o = j
-          let wi = 1
-          if (sk !== AWAKE) {
-            i = j
-            o = k
-          } else if (sj === AWAKE) {
-            const h = (dx * upX + dy * upY + dz * upZ) * hScale
-            wi = 0.5 + (h > 1 ? 1 : h < -1 ? -1 : h) * massSpread
-          }
-          pairA[n] = i
-          pairB[n] = o
-          pairW[n] = wi
-          n++
-          // Pre-stabilisation (see preStabilize): leftover overlap at the start
-          // positions is pushed apart here, moving start and prediction together.
-          const ex = qox[i] - qox[o]
-          const ey = qoy[i] - qoy[o]
-          const ez = qoz[i] - qoz[o]
-          const e2 = ex * ex + ey * ey + ez * ez
-          if (e2 < d02 && e2 > 1e-12) {
-            const e = Math.sqrt(e2)
-            const pen = (d0 - e) / e
-            const cx = ex * pen
-            const cy = ey * pen
-            const cz = ez * pen
-            qox[i] += cx * wi
-            qoy[i] += cy * wi
-            qoz[i] += cz * wi
-            qx[i] += cx * wi
-            qy[i] += cy * wi
-            qz[i] += cz * wi
-            if (qst[o] === AWAKE) {
-              const wo = 1 - wi
-              qox[o] -= cx * wo
-              qoy[o] -= cy * wo
-              qoz[o] -= cz * wo
-              qx[o] -= cx * wo
-              qy[o] -= cy * wo
-              qz[o] -= cz * wo
-            }
-          }
-        }
-      }
-    }
-    this.nPairs = n
-  }
-
-  private growPairs(): void {
-    const a = new Int32Array(this.pairA.length * 2)
-    a.set(this.pairA)
-    const b = new Int32Array(this.pairB.length * 2)
-    b.set(this.pairB)
-    const w = new Float32Array(this.pairW.length * 2)
-    w.set(this.pairW)
-    this.pairA = a
-    this.pairB = b
-    this.pairW = w
+    const n = this.kern.sand_gather(
+      L.qx, L.qy, L.qz, L.qox, L.qoy, L.qoz, L.qst, L.kKey, L.cStart, L.cEnd, L.rows, L.kAct,
+      this.nLive, this.nAct, L.pairA, L.pairB, L.pairW, this.pairCap,
+      reach * reach, 2 * this.radius, 1 / (2 * this.radius), SAND.massScaling, this.upX, this.upY, this.upZ,
+    )
+    this.nPairs = n < this.pairCap ? n : this.pairCap
+    // More pairs than room (a burst of grains in one spot): those past it wait a step.
+    if (n > this.pairCap) this.reservePairs(Math.ceil(n * 1.5))
   }
 
   /**
@@ -1264,69 +1249,14 @@ export class SandSim {
   }
 
   /**
-   * Particle ↔ particle, position based: separate overlapping pairs (by the pair's
-   * share, all of it when the partner sleeps), then static / kinetic friction on the
-   * relative tangential displacement over the step (Coulomb: limited to μ × penetration).
+   * Particle ↔ particle, position based (in the kernel, sand_solve_pairs): separate
+   * overlapping pairs (by the pair's share, all of it when the partner sleeps), then
+   * static / kinetic friction on the relative tangential displacement over the step
+   * (Coulomb: limited to μ × penetration).
    */
   private solvePairs(): void {
-    const d0 = 2 * this.radius
-    const d02 = d0 * d0
-    const { qx, qy, qz, qox, qoy, qoz, qst, pairA, pairB, pairW } = this
-    const mu = SAND.friction
-    for (let c = 0; c < this.nPairs; c++) {
-      const i = pairA[c]
-      const j = pairB[c]
-      let dx = qx[i] - qx[j]
-      let dy = qy[i] - qy[j]
-      let dz = qz[i] - qz[j]
-      const dist2 = dx * dx + dy * dy + dz * dz
-      if (dist2 >= d02) continue
-      let dist = Math.sqrt(dist2)
-      if (dist < 1e-6) {
-        // Exactly on top of each other: separate along a fixed, index-dependent direction.
-        const a = (i * 2.399963) % (Math.PI * 2)
-        dx = Math.cos(a) * 1e-3
-        dy = 1e-3
-        dz = Math.sin(a) * 1e-3
-        dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
-      }
-      const inv = 1 / dist
-      const nx = dx * inv
-      const ny = dy * inv
-      const nz = dz * inv
-      const pen = d0 - dist
-      const jAwake = qst[j] === AWAKE
-      const wi = pairW[c]
-      // Friction: tangential part of the relative displacement this step.
-      let tx = qx[i] - qox[i]
-      let ty = qy[i] - qoy[i]
-      let tz = qz[i] - qoz[i]
-      if (jAwake) {
-        tx -= qx[j] - qox[j]
-        ty -= qy[j] - qoy[j]
-        tz -= qz[j] - qoz[j]
-      }
-      const tn = tx * nx + ty * ny + tz * nz
-      tx -= tn * nx
-      ty -= tn * ny
-      tz -= tn * nz
-      const tl2 = tx * tx + ty * ty + tz * tz
-      const lim = mu * pen
-      const f = tl2 <= lim * lim ? 1 : lim / Math.sqrt(tl2)
-      // Total correction of i relative to j: out along n, back along the slide.
-      const cx = nx * pen - tx * f
-      const cy = ny * pen - ty * f
-      const cz = nz * pen - tz * f
-      qx[i] += cx * wi
-      qy[i] += cy * wi
-      qz[i] += cz * wi
-      if (jAwake) {
-        const wj = 1 - wi
-        qx[j] -= cx * wj
-        qy[j] -= cy * wj
-        qz[j] -= cz * wj
-      }
-    }
+    const L = this.lay
+    this.kern.sand_solve_pairs(L.qx, L.qy, L.qz, L.qox, L.qoy, L.qoz, L.qst, L.pairA, L.pairB, L.pairW, this.nPairs, L.apart, 2 * this.radius, SAND.friction)
   }
 }
 
