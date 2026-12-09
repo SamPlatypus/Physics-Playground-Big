@@ -6,7 +6,7 @@
 // Drives real CDP touch events: spawning, grab / drag / fling, the OrbitControls
 // safeguard, both gesture modes, the 150-body cap, gravity presets, material
 // sliders, Clear All and the haptics calls (navigator.vibrate is stubbed to record),
-// and everything since: drawers, themes, Puzzle mode, materials and heat, and fire.
+// and everything since: drawers, themes, Puzzle mode, materials and heat, fire, and sand.
 // The dev build exposes the engine as window.__playground for introspection.
 const { chromium, devices } = require('playwright')
 const fs = require('fs')
@@ -4418,6 +4418,12 @@ let crashState = null
     check(`Puzzle exit restores the full stashed sandbox at ${vp.name}`, pz.stashCount >= 100 && back === pz.stashCount, `${back} restored of ${pz.stashCount} stashed`)
     await ctx2.close()
   }
+
+  // =====================================================================
+  // Pass 4B-1: sand — the Pour tool, the particle pool, piles, bodies, sleep and
+  // wake, and the sandbox tools around it (scripts/touch-sand.cjs, a page of its own)
+  // =====================================================================
+  await require('./touch-sand.cjs')({ browser, devices, URL, OUT, check, sleep })
 
   const ctx3 = await browser.newContext({ ...devices['Pixel 7'] })
   await ctx3.addInitScript(() => {

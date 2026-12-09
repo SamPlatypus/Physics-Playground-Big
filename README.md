@@ -6,6 +6,8 @@ You can also shake the phone (or press Tremor) for an earthquake, freeze time an
 
 Bodies can be made of **Standard**, **Wood**, **Ice** or **Metal**. Each material has its own weight, grip, bounce and look. Heat flows between touching bodies, hot metal glows, and hot ice shrinks step by step until it melts away. Light wood with the **Torch** and fire spreads along whatever touches it. Each block burns once, then crumbles into glowing embers that can light the next block, melt ice or heat metal.
 
+Hold a finger on the floor with **Pour** to pour sand: up to 2000 grains that heap into piles at a natural 30–40° slope, pour over and around every shape (sliced halves included), ride along on a block you drag, and drop when the block under them shatters.
+
 **Puzzle mode** swaps the sandbox for three slingshot levels: one heavy ball, one shot, and a red target block to knock off its pedestal. Pull the ball back, aim along the dashed arc, and let go. Clearing a level unlocks the next, and your progress is remembered. Your sandbox is kept in memory and comes back exactly as it was when you exit.
 
 **Stack:** React 19 · Tailwind CSS 4 · Lucide icons · Three.js · [Rapier](https://rapier.rs) (`@dimforge/rapier3d-compat`, WASM) · Vite + `vite-plugin-pwa`
@@ -27,24 +29,25 @@ To try it on an Android phone, open the dev server's network URL in Chrome. For 
 | **Arena** | 8 × 8 × 8 m glass box: lit floor with an anti-aliased glowing grid, fresnel glass walls and ceiling (the ceiling contains inverted gravity), a glowing edge frame, and one shadow-casting directional light. |
 | **HUD** | One row that never wraps, even at 360 px or on a short landscape screen. On the left, a compact `FPS • count/150` badge, plus a debris count and a recycle icon at the cap. On the right, 32 px **Mute**, **Freeze** and **Clear** buttons, each with a 44 px touch area. In Puzzle mode the same row shows the level chip (**L1 TOPPLE ⌄**, which opens the level select), the shot counter (**1/1**, labelled *Shots* on wider screens) and **Mute**, **Reset** and **Exit**. |
 | **Control deck** | Two thumb-height rows at the bottom. The top row picks the touch tool (**Grab · Camera · Slice**) and opens the **Forces**, **World** (Environment) and **Tools** drawers. The bottom row starts with the **Sandbox / Puzzle** switch, then the **material chip** (it shows the current material and opens the material picker), then the spawner (**Cube · Sphere · Cylinder · Nitro**): tap for one, hold to keep spawning. In any material other than Standard, the shape icons take that material's tint. It fits a 360 px screen without overlap, and collapses to a single strip on short landscape screens. In Puzzle mode the deck is a single row: the switch, an instruction, and the **World** and **Tools** drawers. |
-| **Touch tools** | *Grab*: one finger grabs, drags and flings bodies. *Camera*: one finger orbits. *Slice*: one finger draws a laser. *Torch* (armed from the Tools drawer): a tap lights wood, or heats metal, ice and Standard to T = 1. Two-finger pinch zooms in every tool. |
+| **Touch tools** | *Grab*: one finger grabs, drags and flings bodies. *Camera*: one finger orbits. *Slice*: one finger draws a laser. *Torch* (armed from the Tools drawer): a tap lights wood, or heats metal, ice and Standard to T = 1. *Pour* (also from the Tools drawer): hold on the arena to pour sand under your finger. Two-finger pinch zooms in every tool. |
 | **Shattering** | A hard enough impact (a ~6 m drop, a hard throw, or a nearby blast) shatters a shape into 4–6 faceted debris shards. Toggle it with **Destructible** in the Forces drawer. |
 | **Laser slicing** | Swipe in Slice mode to cut every shape the beam crosses: cubes become two prisms, spheres two hemispheres, and cylinders two shorter cylinders or two half-cylinders. The beam leaves a glowing trail and sparks. |
 | **Singularities** | Pick **Black hole** or **Repulsor** in the Forces drawer, then tap the arena to place it. Drag its core to move it; tap the core to dismiss it. Only one can exist at a time. |
 | **Nitro** | Hazard-striped blocks with a pulsing reactor core. They detonate on a hard impact, a laser cut, or another blast's shockwave. Neighbours go off as a rolling chain reaction. |
-| **Drawers** | One slide-up sheet with three tabs:<br>• *Forces*: gravity presets (−9.81, −1.62, −3.71, 0, +9.81 m/s²), the singularity picker, **Tremor** and **Destructible**.<br>• *Environment*: the four colour themes, plus restitution (dead thud → superball) and friction (ice glide → high grip) sliders.<br>• *Tools*: the **Torch**, **Snapshot**, three save slots, Haptics and Reset view.<br>Changes apply live. While the sheet is open, the 3D view slides and zooms into the area left visible, and picking still lines up. |
+| **Drawers** | One slide-up sheet with three tabs:<br>• *Forces*: gravity presets (−9.81, −1.62, −3.71, 0, +9.81 m/s²), the singularity picker, **Tremor** and **Destructible**.<br>• *Environment*: the four colour themes, plus restitution (dead thud → superball) and friction (ice glide → high grip) sliders.<br>• *Tools*: the **Torch**, **Snapshot**, **Pour** with its material picker (Sand; Water and Acid shown as coming soon), three save slots, Haptics and Reset view.<br>Changes apply live. While the sheet is open, the 3D view slides and zooms into the area left visible, and picking still lines up. |
 | **Sound** | Procedural Web Audio, with no sample files:<br>• collisions: pentatonic tones, where heavy hits are low thuds and light hits are crisp ticks<br>• shatter: a crystalline burst<br>• slice: a whoosh plus a knife hiss<br>• Nitro: a sub-bass boom that rises in pitch along a chain<br>• singularities: a black-hole rumble and a pulsing repulsor hum<br>• tremor: an escalating rumble<br>• a shutter click for snapshots<br>• fire: a crackle loop that grows with the number of fires, a whoosh on each ignition (at most 4 a second), and a fizz when the Torch meets the 24-fire cap<br>The Mute state is remembered. |
-| **Tremor** | Shake the phone hard (more than 18 m/s² of linear acceleration) or press **Tremor**. Every body is woken, then horizontal gravity oscillates (`g_x = sin(2π·3.4·t)·6 m/s²`) for 1.2 s with small vertical bounces and a settling decay. It comes with a rumble and a `[40,60,40,80,50]` vibration pattern. |
+| **Tremor** | Shake the phone hard (more than 18 m/s² of linear acceleration) or press **Tremor**. Every body and every grain of sand is woken, then horizontal gravity oscillates (`g_x = sin(2π·3.4·t)·6 m/s²`) for 1.2 s with small vertical bounces and a settling decay. It comes with a rumble and a `[40,60,40,80,50]` vibration pattern. |
 | **Themes** | **Industrial** (default): charcoal, hazard yellow, safety orange, concrete. **Neon Synth**: dark violet, hot pink, cyan, lime. **Pastel Clay**: terracotta, sage, peach, sky blue. **Blueprint**: navy, white grid, wireframe shades. A theme retints the arena, lights and UI accent, and recolours every live body. |
 | **Materials** | The material chip opens a sheet with four cards: **Standard** (the classic shapes), **Wood** (light and grippy; it burns), **Ice** (slippery and slightly see-through; melts when hot) and **Metal** (heavy and dead; glows when hot). The choice applies to every new body, Nitro included, and is remembered. Each material keeps its own tint, roughness and metalness in all four themes. |
 | **Heat** | Temperature runs from 0 (ambient) to 1. Heat flows between bodies in real contact and fades slowly back to ambient. Metal conducts five times faster than the other materials. Above 0.3 metal glows, from cherry red to yellow-orange. Above 0.4 ice gets a water sheen and melts: it shrinks by 15% five times, with a short hiss each time, and then dissolves. Heat comes from the Torch and from fire. |
 | **Fire** | Sandbox only. A Torch tap lights intact wood that has never burned. A burning block is held at T = 1 for 6 s, glowing orange and darkening, then it has burned for good. With **Destructible** on it crumbles into embers; with it off it chars in place, dark and cooling. Fire spreads only through contact: wood that touches a burning block, metal above 0.7 or an ember above 0.4 for 1 s catches. At most 24 blocks burn at once; a block that is ready while the fire is at the cap catches as soon as a slot frees. Embers are debris that glow with their heat, cool fast (0.3/s), conduct like anything else and fade like any debris. Nothing that is debris ever catches fire. Slicing a burning block gives two burning halves that finish its burn. Burning blocks carry flames, glowing embers throw sparks, and smoke puffs up when an ember burns out; a crackle grows with the number of fires and each new fire whooshes. |
-| **Freeze** | Stops `world.step()` while rendering continues: orbit, pinch and two-finger pan around the paused moment. Heat, melting, fire and the fire particles pause too, and the Torch can't be used. Sounds and the singularity drone cut out immediately; the fire crackle fades out and comes back on unfreeze. |
-| **Save / load** | Three `localStorage` slots. Debris is never saved; sliced halves keep their cut shape. Each body's material is saved, and so is whether wood has burned (a block burning at save time saves as charred), but temperature, pins and melt progress are not: a loaded scene comes back cold, with no fire. Saves from before materials load as Standard. A loaded scene comes back frozen with zero velocity, and bodies that were at rest come back asleep. |
+| **Sand** | Sandbox only. Up to 2000 grains (radius 6 cm), simulated on the CPU apart from the rigid bodies and not counted toward the 150-body cap. Grains collide with the floor, walls and ceiling, with each other and with every body shape, at the current gravity preset. They pile at 30–40°, slide off moving bodies or ride on them, and fall asleep when still, so a settled pile costs nothing. Bodies are not pushed by sand yet. At 2000 grains, pouring stops with a soft tick; settled sand is never recycled. One draw call, coloured per theme. |
+| **Freeze** | Stops `world.step()` while rendering continues: orbit, pinch and two-finger pan around the paused moment. Heat, melting, fire, the fire particles and the sand pause too, and the Torch and Pour can't be used. Sounds and the singularity drone cut out immediately; the fire crackle fades out and comes back on unfreeze. |
+| **Save / load** | Three `localStorage` slots. Debris is never saved; sliced halves keep their cut shape. Sand is not saved yet, and loading a scene clears it. Each body's material is saved, and so is whether wood has burned (a block burning at save time saves as charred), but temperature, pins and melt progress are not: a loaded scene comes back cold, with no fire. Saves from before materials load as Standard. A loaded scene comes back frozen with zero velocity, and bodies that were at rest come back asleep. |
 | **Snapshot** | Renders a clean full-frame image, encodes it as PNG, and opens a preview with **Download** (and **Share** where the browser supports sharing files). |
 | **Haptics** | `navigator.vibrate`: 10 ms spawn tick; 15 ms grab and slice taps; 30 ms fling; 25 ms slingshot launch; 40 ms puzzle victory; 20 ms collision rumble (at most once every 120 ms); `[40, 30, 80]` per explosion (at most once every 200 ms); 15 ms when something catches fire (at most once every 500 ms); the tremor pattern. It no-ops where unsupported and can be toggled in Tools. |
 | **Offline** | A Workbox service worker precaches everything (about 5 MB, mostly Rapier's inlined WASM). Updates prompt instead of auto-reloading, so a running simulation is never wiped. |
-| **Puzzle mode** | Three levels, each a fixed pedestal with blocks that start asleep and can't break until the first shot, a red target block marked by a bobbing chevron, and a heavy ball (4 kg) in a slingshot:<br>• **L1 Topple**: a 4-block tower; knock the red top block off.<br>• **L2 Shielded**: the target sits at the back, behind a low wall. Lob the ball over it.<br>• **L3 Chain**: a heavy stack guards the target. Hit the Nitro block beside it, or hit the stack hard.<br>Touch the ball and drag back: it moves on a fixed aim plane through the launch point, the rubber bands stretch, camera orbit is off, and a dashed arc previews the flight. A longer pull is both stronger and steeper (25° → 70°), and sideways aims the shot. Let go to fire, with a twang and a 25 ms buzz. You get one shot (**1/1 → 0/1**); further drags just orbit the camera.<br>**Victory** comes the moment the target drops below the pedestal top; **Defeat** once everything has settled. A compact card offers **Retry**, **Next** and **Levels**, and the camera can still orbit behind it. **Reset** rebuilds the level and reloads the shot. Spawning, slicing, singularities, Tremor, Freeze, Clear All, Save/Load, the Torch and fire are off; theme, Mute, Snapshot and camera orbit still work. |
+| **Puzzle mode** | Three levels, each a fixed pedestal with blocks that start asleep and can't break until the first shot, a red target block marked by a bobbing chevron, and a heavy ball (4 kg) in a slingshot:<br>• **L1 Topple**: a 4-block tower; knock the red top block off.<br>• **L2 Shielded**: the target sits at the back, behind a low wall. Lob the ball over it.<br>• **L3 Chain**: a heavy stack guards the target. Hit the Nitro block beside it, or hit the stack hard.<br>Touch the ball and drag back: it moves on a fixed aim plane through the launch point, the rubber bands stretch, camera orbit is off, and a dashed arc previews the flight. A longer pull is both stronger and steeper (25° → 70°), and sideways aims the shot. Let go to fire, with a twang and a 25 ms buzz. You get one shot (**1/1 → 0/1**); further drags just orbit the camera.<br>**Victory** comes the moment the target drops below the pedestal top; **Defeat** once everything has settled. A compact card offers **Retry**, **Next** and **Levels**, and the camera can still orbit behind it. **Reset** rebuilds the level and reloads the shot. Spawning, slicing, singularities, Tremor, Freeze, Clear All, Save/Load, the Torch, fire and Pour are off (any sand is cleared on entry and doesn't come back on exit); theme, Mute, Snapshot and camera orbit still work. |
 | **Persistence** | Gravity, sliders, touch tool, theme, material, Mute, and the Destructible and Haptics toggles are remembered in `localStorage`, alongside the save slots. Puzzle progress (cleared levels and the last level played) has its own key, `pp.puzzle.progress`, separate from the save slots. If storage is unavailable the app still works, with in-memory settings. |
 
 ## How the key safeguards work
@@ -266,6 +269,76 @@ Notes from building it:
 - **Measure the frame, not the submission.** `gl.finish()` returns at once in Chrome, so frame timings read 0.6 ms on SwiftShader. A 1-pixel `readPixels` waits for the frame to finish, which gives 26–70 ms on the CPU rasteriser. Interleaving with and without particles, after a warm-up frame, keeps the comparison steady.
 - **Photo comparisons need settled bodies.** Fresh bodies pop in over 0.22 s of real time, frozen or not, so two snapshots taken right after a spawn differ even with identical physics. The photo test waits for the pop-in first.
 
+## Pass 4B-1: Sand
+
+Sand is a particle system of its own, separate from the Rapier bodies: grains poured from the Tools drawer that collide with the arena, with each other and with every body shape. They pile up, ride along on moving bodies, and fall asleep when still. In this pass they never push bodies (the coupling is one-way), and singularities don't touch them.
+
+- **How sliced halves are stored** (checked before building the collisions; it decides how sand meets a half):
+  - A cut cube becomes a `box` form: a plain cuboid at the cut size.
+  - A sphere becomes two `hemisphere` forms: the sphere primitive plus the cut plane (local y = 0).
+  - A cylinder cut across its axis becomes two shorter `cylinder` forms. Cut along its axis, it becomes two `halfcyl` forms: the cylinder primitive plus the cut plane (local x = 0).
+  - Impact shards (`shard`) are convex hulls only, with no primitive.
+
+  So halves are primitive + cut plane, and the sand uses exactly that. Shards use their hull's face planes, built once and cached on the body (20 for a shard).
+- **The pool** (`src/engine/sand.ts`). 2000 grains of radius 0.06 m in flat typed arrays, allocated once. They are not bodies, so they don't count toward the 150-body cap. A free list hands slots out and takes them back: Clear All returns every one, and so does a grain that leaves the arena.
+- **The step.** It runs once per physics step, right after Rapier's, with the same dt and the current gravity vector: the preset plus the Tremor's sideways sway. It is position based:
+  1. Predict each awake grain's position from its velocity and gravity. Speed is capped at a terminal 4.5 m/s, so a grain moves at most about 1.25 radii a step and never tunnels through a resting grain or a thin shard.
+  2. Gather contact pairs from a uniform spatial hash (one cell per diameter plus 1 cm). Grains are radix-sorted by cell so each neighbourhood is scanned in one contiguous run. When most grains are awake, each pair is visited once from a half-shell of cells. Overlap left over from the last step is pushed apart here, moving the start position too, so it doesn't turn into speed.
+  3. Two Gauss-Seidel passes over the arena, the bodies and the grain pairs, then one more over the arena and the bodies, so nothing ends a step inside the glass or a body.
+  4. Velocity is the step's displacement over dt. A correction may only speed a grain up to its own speed, the speed of a body carrying it, or 1 m/s, so a deep overlap untangles without flinging grains about.
+
+  Between grains, the upper grain (along gravity) takes more of each correction ("mass scaling"), so a pile carries its weight down to the floor within a couple of passes. Grain-on-grain Coulomb friction is μ = 0.23; against the arena and bodies it is 0.7.
+- **Grain ↔ body.** A grain near a body is tested in the body's local frame at its current pose. If the signed distance d is below the radius r:
+  1. Move the grain out along the contact normal by r − d.
+  2. Take v_rel = v_grain − v_body at that point (linear + ω × r) and remove its inward normal part (restitution 0).
+  3. Apply Coulomb friction (μ = 0.7) to the tangential part.
+  4. The new velocity is v_body at the point + the corrected v_rel.
+
+  So sand on a moving body is carried or pushed. The distance functions are:
+  - *Sphere and box:* standard closest point. Cubes and Nitro blocks keep their rounded edges.
+  - *Cylinder:* outside, clamp y to [−H, H] and the radial distance to R, with the normal from that point to the grain. Inside, leave by the shallower of side (R − d) and cap (H − |y|); ties and the axis itself use the cap.
+  - *Sliced halves* never use the parent shape. A hemisphere is max(sphere, cut plane) and a half-cylinder max(cylinder, cut plane), each positive on the removed side. The push goes along whichever term is larger.
+  - *Shards:* the maximum over the cached face planes, pushed along that face's normal. Past 32 planes the hull's bounding box would be used; no shard has that many.
+
+  Body velocities come from the same current and previous poses that drive rendering. Bodies are found through a coarse grid of their world boxes, rebuilt each step.
+- **Sleep and wake.**
+  - *Sleep:* a grain sleeps once its speed stays below 0.02 m/s for 20 consecutive steps (1/3 s). Its "speed" is its real displacement per step, averaged over a few steps, so a grain wedged between neighbours and rocking by a millimetre still sleeps. Sleeping grains skip integration but stay fixed obstacles for awake ones.
+  - *Body motion:* each step, every body faster than 0.05 m/s or 0.1 rad/s wakes the sleeping grains in hash cells overlapping its world box grown by 2r.
+  - *Removal or shrink:* when a body shatters, melts a step, shrinks away on Clear, is recycled or despawns, the grains in its last world box (grown by 2r) wake.
+  - *Neighbour:* a grain that moves more than r in one step wakes the 3×3×3 cells around it on the next step, one ring per step.
+  - *Global:* a gravity preset change, the start of a Tremor and Freeze release wake every grain.
+- **The Pour tool.** It lives in the Tools drawer next to a material picker: **Sand**, chosen, with **Water** and **Acid** shown disabled ("coming soon"). Arming it closes the drawer and marks the Tools button, and a hint reads *Pour · hold on the floor to pour sand*.
+  - Holding a finger on the arena pours about 200 grains a second from a 15 cm spout 0.9 m above the surface under the finger: the top of the highest sleeping sand or body within 30 cm. The grains leave with a 1 m/s push along "down", so a Zero-G pour still lands somewhere, and an inverted pour comes from below. Sliding the finger moves the spout.
+  - Camera orbit is off while the finger is down.
+  - At 2000 grains, pouring stops with a soft tick (a quiet click and a short buzz, once per hold). Settled sand is never recycled to make room.
+  - The Torch and Pour put each other away, and picking a deck tool puts Pour away. While frozen, the switch is disabled.
+- **Rendering** (`src/engine/sandFx.ts`). One `InstancedMesh` of low-poly spheres (icosahedra): one draw call, and none when there is no sand. Awake grains are interpolated between physics steps like bodies. Each theme has its own sand colour (Industrial ochre, Neon peach, Pastel tan, Blueprint pale sand). A theme switch only changes the material's colour, so no new shader program is compiled. Grains receive shadows but don't cast them, and snapshots include them.
+- **Around the sandbox.**
+  - Clear All removes every grain.
+  - Freeze halts the sand, and pouring is refused.
+  - A Tremor wakes every grain, sways it with the same sideways gravity as the bodies, and gives grains near the floor the same small vertical kicks.
+  - Gravity: sand follows all five presets. In Zero-G, resting grains float where they are; unlike bodies, they get no lift.
+  - Puzzle mode hides and refuses Pour. Entering clears the sand, which is not stashed, so exiting doesn't bring it back.
+  - **Saves don't include sand in this pass.** A saved scene holds bodies only, and loading a scene clears the sand.
+- **Debug hooks (dev builds).** On `window.__playground`:
+  - grains and stats: `debugSandStats()`, `debugSandGrains()`, `debugSandCheck()` (the smallest grain-to-body distance per body, using the sand's own shapes, plus grains below the floor, outside the arena or non-finite)
+  - setup: `debugSandSpawn({ points | at, n, cols, spacing, velocity })`, `debugSandClear()`, `debugSandWakeAll()`, `debugSandReset()`
+  - timing and tuning: `debugSandTimings(minAwake, maxAwake)`, `debugSandParams(patch)`
+  - gestures without a finger: `debugPour({ start, move, stop })`, `debugDrag(id, { start, to, end })`
+  - bodies: `debugSpawnForm(type, dims, at, euler)`
+  - rendering: `debugSandRender()`, `debugSandDrawCalls()`, `debugSandFx({ hidden })`
+
+  On `window.__audio`: `pourCues`.
+
+Notes from building it:
+
+- **Deviation: drift wakes.** Besides the neighbour rule above, a grain that has drifted more than r from where it woke also wakes the 3×3×3 cells around it, once per wake. A slow avalanche never moves r in a single step, so without this the grains it uncovered or leaned on stayed asleep as fixed obstacles, and piles settled into odd shapes. Turning it off didn't make anything settle sooner.
+- **The sleep window is 20 steps, not 30.** The spec allows tuning μ and the sleep window. With 30, a cluster of grains creeping down a flank just above 0.02 m/s could keep a 1000-grain pour awake for up to about 12 s (1 pour in 40). With 20, the slowest of 120 simulated pours slept 9.4 s after the pour began, the median 8.2 s.
+- **A contact bug the tests found.** A grain hitting the floor or a body at speed used to be put back where its step had started, stopping it up to a step's travel short of the surface. A lone grain could then hover up to g·dt² ≈ 2.7 mm above the floor. Now the grain ends on the surface and only the inward part of its velocity is removed, as the contact rule says.
+- **The arena is closed** (floor, walls and a ceiling), so sand can't fall off an edge. A grain that ends a step more than 0.5 m outside the arena, or non-finite, is removed and its slot returns to the pool. This is a safety net, covered by the unit tests; play doesn't reach it.
+- **Grain friction 0.23, body friction 0.7.** Equal spheres that can't roll lock into pockets, so a low grain friction already gives the 30–40° angle. At 0.23, simulated piles stand at 31–39°, median 35°; 0.25 reached 40.3°.
+- **Known limit: settling after a Tremor.** A quake loosens the whole pile. It is asleep again about 2 s after the quake ends, but in roughly 3% of quakes one or two grains slip or creep until 3–3.5 s. A block driven straight through a pile, rather than past it, settles in 2–2.7 s, up to about 3 s. Local disturbances (dragging past a pile, carrying sand, a shatter, a gravity change) settle well within 3 s.
+
 ## Performance
 
 Physics cost was measured by stepping the real engine with rendering paused, on a 2.1 GHz Xeon. A mid-range phone is roughly 2–4× slower; a 60 fps frame is 16.7 ms.
@@ -280,6 +353,10 @@ Physics cost was measured by stepping the real engine with rendering paused, on 
 | One heat tick: 150 bodies, all hot, 160–190 touching pairs | 0.04–0.07 / 0.1–0.2 / 0.3 ms |
 | A 40-block wood pile burning out (about 35 blocks burn, up to ~130 bodies with embers), 60 s | 0.15–0.25 / 1.3–2.3 / 2.5–4.5 ms |
 | The same pile with fire particles (the pool at its 200 cap) | 0.20–0.28 / 1.9–3.3 / 2.6–5.4 ms |
+| Sand step alone: 2000 grains all awake (a poured heap held awake, about 2700 contacts) | 1.23–1.35 / 1.4–1.9 / 2.1–3.3 ms |
+| Sand step alone: the same 2000 grains settled and asleep | under 0.01 ms |
+
+The sand numbers are the engine's own per-step sand timings, taken in the headless test browser on the same machine (budget: 1.5 ms average and 3 ms p95 awake, 0.2 ms settled). The sand adds exactly one draw call, and none when there is no sand.
 
 A heat tick runs once every 6 physics steps, so it adds well under 0.01 ms per step on average. Walking Rapier's contact manifolds directly cost about 0.35 ms per tick, with garbage-collection spikes from the WASM wrappers; the event-driven contact sets replaced that.
 
@@ -303,6 +380,9 @@ src/
     breakage.ts           pure geometry: fracture layouts and slice bisection
     effects.ts            pooled impact rings, explosions, laser overlay, singularity visuals
     fireFx.ts             fire particles: one pool of 200 flames / sparks / smoke, one draw call
+    sand.ts               sand: a 2000-grain pool, position-based solver, spatial hash, body
+                          distance functions (incl. sliced halves and shard hulls), sleep / wake
+    sandFx.ts             sand rendering: one instanced mesh, themed colour
     nitro.ts              canvas-drawn hazard texture + pulsing emissive core
     audio.ts              procedural Web Audio: voices, LRU polyphony, compressor, drones, fire
                           crackle / whoosh / fizz, stub mode
@@ -327,12 +407,14 @@ scripts/
   touch-test.cjs          end-to-end Android touch test (Playwright)
   heat.test.mjs           unit tests for the pure heat model (node --test)
   fire.test.mjs           unit tests for the pure fire rules (node --test)
+  sand.test.mjs           unit tests for the sand core (node --test)
+  touch-sand.cjs          the sand part of the touch test, in a page of its own
   generate-icons.mjs      renders public/favicon.svg into the PWA PNG icons
 ```
 
 ## Testing
 
-`npm run test:unit` runs the unit tests for the pure heat and fire models (`scripts/heat.test.mjs` and `scripts/fire.test.mjs`, on Node's built-in test runner; Node 22.18 or later loads the TypeScript modules directly). `npm test` runs the unit tests and then the touch test.
+`npm run test:unit` runs the unit tests for the pure heat and fire models and the sand core (`scripts/heat.test.mjs`, `scripts/fire.test.mjs` and `scripts/sand.test.mjs`, on Node's built-in test runner; Node 22.18 or later loads the TypeScript modules directly). `npm test` runs the unit tests and then the touch test.
 
 The 11 heat unit tests cover:
 
@@ -362,9 +444,21 @@ The 12 fire unit tests cover:
 - per-body cooling rates in `heatTick()`
 - an ember cooling freely on cold wood lights it after 1 s, still above 0.4
 
+The 9 sand unit tests cover:
+
+- the cylinder distance rules: outside to the nearest surface point; inside out through the shallower of side and cap, with ties and the axis going to the cap
+- sliced halves as max(primitive, cut plane), pushed along the larger term (hemisphere and half-cylinder)
+- hull face planes (repeated points merged), the distance as the max over planes, and the bounding box past 32 planes
+- the pool: 2100 spawns give exactly 2000 grains and 100 refusals, and nothing is removed to make room
+- a non-finite grain is removed and its slot handed out again; Clear returns every slot
+- 1000 grains poured at 200/s (three seeds): all asleep within 10 s, a 30–40° slope, and asleep is a fixed point
+- after settling on a box, a sphere, upright and sideways cylinders, a hemisphere (flat and tilted), a half-cylinder and a shard hull: no grain centre closer than r − 1 mm, none below the floor
+- free fall matching each gravity preset exactly, Zero-G drift without falling, resting on the floor or the ceiling
+- a wake box wakes only the grains inside it, and wakeAll wakes all
+
 `npm run test:touch` drives the dev server in an emulated Pixel 7 using real touch events over the Chrome DevTools Protocol. Start `npm run dev` first. It needs Playwright with Chromium available to Node (`npm i -D playwright && npx playwright install chromium` if you don't have it).
 
-The script checks 306 behaviours.
+The script checks 338 behaviours.
 
 **Phase 1**
 
@@ -555,6 +649,44 @@ Test 1 (sliced burning wood) is listed with the 4A-2a slice checks above. Partic
   - It prints a `BENCH fire particles:` line.
 - **14. Layout:** at 360×740 and 740×360, a block lit by a real Torch tap carries its 6 flames, drawn, with the HUD and deck in place and no overflow. `51-fire-particles-<W>x<H>.png` is saved.
 - **13** is the rest of the suite: every 4A-2a fire check and the Puzzle checks still pass unchanged.
+
+**Pass 4B-1: Sand**
+
+The sand checks live in `scripts/touch-sand.cjs` and run in a fresh page of their own, so their timings and error log are the sand's alone. Most of them step the engine inside one page call; the pour gesture uses a real finger.
+
+- **1. The Pour tool:** the Tools drawer has the Pour switch and a material radio group, with Sand checked and Water and Acid disabled. The switch arms Pour: the drawer closes, the Tools button carries the Pour mark, and the toast explains it.
+- **2. A real finger:** a held CDP touch on the arena pours (the pour is active and grains appear under it). While it is held, orbit is off and the camera doesn't move, even as the finger slides. Lifting it stops the pour, and no grains come after.
+- **3. Torch and Pour** put each other away.
+- **4. The pool:**
+  - With 1750 grains on the floor, a long pour fills the pool to exactly 2000 and never past it; the rest is refused.
+  - The first hold ticks once at the cap, and a second hold refused at once ticks again (two `pourCues.full`).
+  - Once all 2000 settle, they are all still there: 2000 spawned, none removed.
+- **5. Clear All** empties the pool and the mesh draws nothing; 2000 grains spawn again straight after.
+- **6. A pile:** 1000 grains poured at one point are all asleep within 10 s of sim time, from the start of the pour. A further second moves nothing, and the slope is 30–40°. It prints a `SAND pile:` line.
+- **7. Shapes:**
+  - The bodies: a cube, a sphere, an upright and a sideways cylinder, a shard (hull, 20 planes), and the sliced halves of a cube (`box`), a sphere (`hemisphere`), an upright cylinder (`halfcyl`) and a sideways cylinder (`cylinder`). Sand is poured onto each one.
+  - After settling, no grain centre is closer than r − 1 mm to any body (by the sand's own shape for it), sand rests on every body, and none is below the floor or outside the arena.
+  - Even while pouring, no grain gets more than 1 cm into a body.
+- **8. Carry:** a cube with sand on it is dragged 1.2 m at 0.5 m/s. The sand moves with it (at least 80% of the cube's travel, typically about 86%), most stays on top, and it is asleep again within 3 s.
+- **9. Wake locality:** a cube is dragged at 1.4 m/s past a settled pile, brushing its foot.
+  - Only a few grains near it wake (well under 60% of the pile; typically about 16 of 300).
+  - A second pile about 5 m away never has a single grain awake, and there are no global wakes.
+  - The woken grains are asleep again within 3 s.
+- **10. Shatter:** a cube under a mound of sleeping sand is shattered. The grains over it wake on the next step, the rest of the mound within a second as the sand under it falls, and the mound drops to the floor. The sand is asleep again within 3 s of the last disturbance (a shard moving or going away).
+- **11. Gravity:** on each preset (Moon, Mars, Zero-G, Inverted, Earth), a probe grain's 0.4 s fall matches g·dt²·n(n+1)/2 within 5 mm, and its sideways drift is exact. A settled patch stays on the floor, floats in place in Zero-G, or rises to the ceiling when inverted. Every preset change wakes every grain.
+- **12. Tremor:** every grain wakes and the pile sways sideways (the mean offset peaks above 1 cm). After the quake ends, at least 99% of the grains are asleep within 3 s and all within 4 s (see the known limit above).
+- **13. Freeze:** grains stop dead, whether stepped by force or by the frame loop. Pouring is refused and the switch is disabled with "Unfreeze to use it". Releasing Freeze wakes every grain.
+- **14. Puzzle mode:** entering clears the sand and hides and refuses Pour. Exiting brings no sand back, and Pour stays put away.
+- **15. Saves:** a saved scene holds only `version`, `savedAt` and `bodies`, with nothing about sand, and loading it clears the sand.
+- **16. Rendering:**
+  - With sand, a render has exactly one more draw call than with the sand hidden; with no sand, none.
+  - Each theme sets its own sand colour, and the shader program count doesn't change.
+  - A frozen photo changes over 500 pixels when the grains are hidden, and two photos with them shown match.
+- **17. Benchmarks:**
+  - A poured 2000-grain heap held awake (sleep switched off): over 400 steps the sand step averages at most 1.5 ms, p95 at most 3 ms.
+  - The same heap asleep averages at most 0.2 ms.
+  - It prints a `BENCH sand step:` line.
+- **18. Errors:** no page errors or warnings during the sand checks, and every position stays finite throughout (checked in 4, 6, 7, 8, 9, 10, 11 and 12).
 
 Strokes that must be fast carry explicit event timestamps. Headless SwiftShader can stall a DevTools touch call for a whole slow frame, which would otherwise make a flick look like "move, pause, lift".
 

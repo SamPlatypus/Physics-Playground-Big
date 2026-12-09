@@ -2504,6 +2504,13 @@ export class PhysicsEngine {
     return { shown, hidden, grains: this.sand.count }
   }
 
+  /** Hide or show the sand mesh (tests: a photo with and without the grains). */
+  debugSandFx(opts: { hidden?: boolean }) {
+    if (opts.hidden !== undefined) this.sandFx.setHidden(opts.hidden)
+    this.markActive()
+    return { hidden: this.sandFx.isHidden, drawn: this.sandFx.drawn }
+  }
+
   /** The Torch on one body, exactly as a tap on it. */
   debugTorch(id: number): TorchResult | null {
     const obj = this.alive.find((o) => o.id === id)
