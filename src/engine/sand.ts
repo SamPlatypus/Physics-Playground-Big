@@ -29,9 +29,10 @@ export const SAND = {
   radius: 0.06,
   /**
    * Coulomb friction between grains. Equal-sized grains that cannot roll already lock
-   * into pockets, so a low value gives the 30–40° angle of repose.
+   * into pockets, so a low value gives the 30–40° angle of repose (0.2 sits near 32°,
+   * 0.23 near 35° and lets a pour come to rest sooner).
    */
-  friction: 0.2,
+  friction: 0.23,
   /** Coulomb friction against bodies and the arena. */
   bodyFriction: 0.7,
   /** Sleep after moving slower than this (m/s) … */
@@ -966,7 +967,9 @@ export class SandSim {
   private gatherPairs(): void {
     const reach = 2 * this.radius + SAND.contactMargin
     const reach2 = reach * reach
-    const { qx, qy, qz, qst, kKey, cStart, cEnd, rows, kAct } = this
+    const d0 = 2 * this.radius
+    const d02 = d0 * d0
+    const { qx, qy, qz, qox, qoy, qoz, qst, kKey, cStart, cEnd, rows, kAct } = this
     const { upX, upY, upZ } = this
     // Mass scaling: share 0.5 ± massScaling × (height difference / one diameter).
     const hScale = 1 / (2 * this.radius)
@@ -1014,19 +1017,48 @@ export class SandSim {
             pairW = this.pairW
             cap = pairA.length
           }
+          let i = k
+          let o = j
+          let wi = 1
           if (sk !== AWAKE) {
-            pairA[n] = j
-            pairB[n] = k
-            pairW[n] = 1
-          } else {
-            pairA[n] = k
-            pairB[n] = j
-            if (sj === AWAKE) {
-              const h = (dx * upX + dy * upY + dz * upZ) * hScale
-              pairW[n] = 0.5 + (h > 1 ? 1 : h < -1 ? -1 : h) * massSpread
-            } else pairW[n] = 1
+            i = j
+            o = k
+          } else if (sj === AWAKE) {
+            const h = (dx * upX + dy * upY + dz * upZ) * hScale
+            wi = 0.5 + (h > 1 ? 1 : h < -1 ? -1 : h) * massSpread
           }
+          pairA[n] = i
+          pairB[n] = o
+          pairW[n] = wi
           n++
+          // Pre-stabilisation (see preStabilize): leftover overlap at the start
+          // positions is pushed apart here, moving start and prediction together.
+          const ex = qox[i] - qox[o]
+          const ey = qoy[i] - qoy[o]
+          const ez = qoz[i] - qoz[o]
+          const e2 = ex * ex + ey * ey + ez * ez
+          if (e2 < d02 && e2 > 1e-12) {
+            const e = Math.sqrt(e2)
+            const pen = (d0 - e) / e
+            const cx = ex * pen
+            const cy = ey * pen
+            const cz = ez * pen
+            qox[i] += cx * wi
+            qoy[i] += cy * wi
+            qoz[i] += cz * wi
+            qx[i] += cx * wi
+            qy[i] += cy * wi
+            qz[i] += cz * wi
+            if (qst[o] === AWAKE) {
+              const wo = 1 - wi
+              qox[o] -= cx * wo
+              qoy[o] -= cy * wo
+              qoz[o] -= cz * wo
+              qx[o] -= cx * wo
+              qy[o] -= cy * wo
+              qz[o] -= cz * wo
+            }
+          }
         }
       }
     }
@@ -1049,42 +1081,12 @@ export class SandSim {
    * Pre-stabilisation: overlap left over from earlier steps (passes that did not fully
    * converge, a burst of spawns) is pushed apart at the start positions, moving both
    * the start and the predicted position, so it never turns into velocity. Without it
-   * the leftover jiggle acts like a shaker table and piles slowly slump flat.
+   * the leftover jiggle acts like a shaker table and piles slowly slump flat. The
+   * overlap itself is resolved in gatherPairs as each pair is found (one pass over the
+   * contacts instead of two); this keeps every start inside the glass afterwards.
    */
   private preStabilize(): void {
-    const d0 = 2 * this.radius
-    const d02 = d0 * d0
-    const { qx, qy, qz, qox, qoy, qoz, qst, pairA, pairB, pairW } = this
-    for (let c = 0; c < this.nPairs; c++) {
-      const i = pairA[c]
-      const j = pairB[c]
-      const dx = qox[i] - qox[j]
-      const dy = qoy[i] - qoy[j]
-      const dz = qoz[i] - qoz[j]
-      const dist2 = dx * dx + dy * dy + dz * dz
-      if (dist2 >= d02 || dist2 < 1e-12) continue
-      const dist = Math.sqrt(dist2)
-      const pen = (d0 - dist) / dist
-      const wi = pairW[c]
-      const cx = dx * pen
-      const cy = dy * pen
-      const cz = dz * pen
-      qox[i] += cx * wi
-      qoy[i] += cy * wi
-      qoz[i] += cz * wi
-      qx[i] += cx * wi
-      qy[i] += cy * wi
-      qz[i] += cz * wi
-      if (qst[j] === AWAKE) {
-        const wj = 1 - wi
-        qox[j] -= cx * wj
-        qoy[j] -= cy * wj
-        qoz[j] -= cz * wj
-        qx[j] -= cx * wj
-        qy[j] -= cy * wj
-        qz[j] -= cz * wj
-      }
-    }
+    const { qx, qy, qz, qox, qoy, qoz } = this
     // Never pre-stabilise a grain into the glass: that would come back out as velocity.
     const r = this.radius
     const { halfX, halfZ, height } = this.arena

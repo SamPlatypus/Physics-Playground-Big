@@ -2315,6 +2315,15 @@ export class PhysicsEngine {
     return made
   }
 
+  /**
+   * Benchmarks and tests only: override sand tuning values (e.g. sleepSteps to hold every
+   * grain awake). Returns the values in force. Call with {} to read them.
+   */
+  debugSandParams(patch: Partial<Record<keyof typeof SAND, number>>): Record<string, number> {
+    Object.assign(SAND as unknown as Record<string, number>, patch)
+    return { ...SAND }
+  }
+
   /** Every grain away (the Clear All path for the sand alone). */
   debugSandClear(): void {
     this.sand.clear()
