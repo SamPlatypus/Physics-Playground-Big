@@ -4452,6 +4452,8 @@ let crashState = null
   // animates (and competes for the CPU) while the sand section times its particle step.
   await page.goto('about:blank')
   await require('./touch-sand.cjs')({ browser, devices, URL, OUT, check, sleep })
+  // Pass 4B-2: two-way particle ↔ body coupling and water (scripts/touch-particles.cjs).
+  await require('./touch-particles.cjs')({ browser, devices, URL, OUT, check, sleep })
 
   const ctx3 = await browser.newContext({ ...devices['Pixel 7'] })
   await ctx3.addInitScript(() => {

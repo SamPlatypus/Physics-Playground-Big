@@ -70,7 +70,7 @@ import {
   type FormType,
 } from './forms'
 import { haptics } from './haptics'
-import { ASLEEP, FREE, SAND, SandShape, SandSim, hullPlanes, makeSandBody, sdf, type SandBody, type SandStats } from './sand'
+import { ASLEEP, FREE, SAND, SandShape, SandSim, bodyDistance, hullPlanes, makeSandBody, sdf, type SandBody, type SandStats } from './sand'
 import { SandFx } from './sandFx'
 import {
   createFloorMaterial,
@@ -295,6 +295,8 @@ interface PhysObject extends FireBody {
   unbreakable: boolean
   /** Hull forms (shards): the collider's face planes for the sand, built once at creation (and on a melt step). */
   sandPlanes: Float32Array | null
+  /** The awake grains' contact impulse as applied last step (J, Σ|J|, Σ|J|·point), low-passed; null until sand touches it. */
+  sandImp: Float64Array | null
 }
 
 interface BodyInit {
@@ -467,6 +469,12 @@ export const POUR = {
 
 /** Sand step timings kept for the benchmark (one per physics step while there is sand). */
 const SAND_TIMING_SAMPLES = 1200
+/** Particle impulse cap per body per step: 0.5 × 9.81 × 4 (× mass × dt). */
+const SAND_IMPULSE_CAP = 0.5 * 9.81 * 4
+/** A sleeping body wakes for more than this × its mass (N·s) from the particles in one step. */
+const SAND_WAKE_IMPULSE = 0.02
+const _sandJ = { x: 0, y: 0, z: 0 }
+const _sandP = { x: 0, y: 0, z: 0 }
 
 function shardPlanes(f: Form): Float32Array | null {
   if (f.type !== 'shard') return null
@@ -765,7 +773,9 @@ export class PhysicsEngine {
   private readonly sand: SandSim
   private readonly sandFx: SandFx
   /** The Pour tool's held finger (null when not pouring). */
-  private pour: { pointerId: number; x: number; z: number; acc: number; ticked: boolean } | null = null
+  private pour: { pointerId: number; x: number; z: number; acc: number; ticked: boolean; rate: number } | null = null
+  /** A fixed body without colliders that test hinges (debugPivot) hang from. */
+  private debugAnchor: RAPIER.RigidBody | null = null
   /** Pour diagnostics: holds started, grains made, grains refused at the cap, soft ticks. */
   private pourStats = { holds: 0, emitted: 0, refused: 0, fullTicks: 0 }
   /** Per physics step with sand: the whole sand step (ms) and the awake count after it. */
@@ -773,8 +783,14 @@ export class PhysicsEngine {
   private readonly sandAwakeAt = new Uint16Array(SAND_TIMING_SAMPLES)
   private sandTimingCursor = 0
   private sandTimingCount = 0
-  /** Body id per sand body slot this step (diagnostics). */
-  private readonly sandBodyIds: number[] = []
+  /** The body behind each sand body slot this step. */
+  private readonly sandBodyObjs: PhysObject[] = []
+  /**
+   * Two-way coupling diagnostics since the last reset: impulses applied, how many were
+   * capped, sleeping bodies woken / left asleep, the largest applied and raw impulse
+   * as a fraction of the cap, and the time spent applying them (ms).
+   */
+  private sandCouple = { applied: 0, capped: 0, woke: 0, dropped: 0, maxApplied: 0, maxRaw: 0, ms: 0 }
   /** Bodies created "asleep": put to sleep after the next step, once their contacts exist. */
   private sleepAfterStep: PhysObject[] = []
   private detonations: { obj: PhysObject; dueStep: number }[] = []
@@ -792,6 +808,8 @@ export class PhysicsEngine {
   private disposed = false
   /** How long every awake body has stayed under the sleep thresholds. */
   private calmTime = 0
+  /** The first body that kept the scene from counting as calm last step (debug). */
+  private calmBreaker = { id: -1, lin: 0, ang: 0 }
 
   private needsRender = true
   /**
@@ -2285,6 +2303,44 @@ export class PhysicsEngine {
     this.pourStats = { holds: 0, emitted: 0, refused: 0, fullTicks: 0 }
     this.sandTimingCursor = 0
     this.sandTimingCount = 0
+    this.sandCouple = { applied: 0, capped: 0, woke: 0, dropped: 0, maxApplied: 0, maxRaw: 0, ms: 0 }
+  }
+
+  /**
+   * Two-way coupling: switch it (`on`), and read its diagnostics since the last
+   * debugSandReset (impulses applied / capped, sleeping bodies woken / left asleep,
+   * the largest applied and raw impulse as a fraction of the cap, ms spent applying).
+   */
+  debugSandCouple(opts: { on?: boolean } = {}) {
+    if (opts.on !== undefined) this.sand.couple = opts.on
+    return { on: this.sand.couple, ...this.sandCouple }
+  }
+
+  /** One grain against every body: signed distance (the sand's own shape) per body id. */
+  debugSandProbe(slot: number) {
+    const s = this.sand
+    this.fillSandBodies()
+    const out: { id: number; d: number; n: number[] }[] = []
+    for (let k = 0; k < s.nBodies; k++) {
+      const b = s.bodies[k]
+      bodyDistance(b, s.px[slot], s.py[slot], s.pz[slot], _sdOut)
+      if (_sdOut.d < 0.3) out.push({ id: b.id, d: _sdOut.d, n: [_sdOut.nx, _sdOut.ny, _sdOut.nz] })
+    }
+    return { pos: [s.px[slot], s.py[slot], s.pz[slot]], v: [s.vx[slot], s.vy[slot], s.vz[slot]], state: s.state[slot], bodies: out }
+  }
+
+  /** Last sand step's summed particle impulse per coupled body (before the cap): J, Σ|J|, point. */
+  debugSandImpulses() {
+    const sim = this.sand
+    const out: { id: number; j: number[]; load: number[]; applied: number[]; jw: number; jm: number; at: number[]; mass: number; asleep: boolean }[] = []
+    for (let k = 0; k < sim.nBodies; k++) {
+      const b = sim.bodies[k]
+      if (!b.coupled) continue
+      const iw = b.jw > 0 ? 1 / b.jw : 0
+      const f = this.sandBodyObjs[k].sandImp
+      out.push({ id: b.id, j: [b.jx, b.jy, b.jz], load: [b.lx, b.ly, b.lz], applied: f ? [f[0] + b.lx, f[1] + b.ly, f[2] + b.lz] : [b.lx, b.ly, b.lz], jw: b.jw, jm: b.jm, at: [b.jpx * iw, b.jpy * iw, b.jpz * iw], mass: this.sandBodyObjs[k].body?.mass() ?? 0, asleep: b.asleep })
+    }
+    return out
   }
 
   /**
@@ -2356,21 +2412,27 @@ export class PhysicsEngine {
   debugSandCheck() {
     const s = this.sand
     this.fillSandBodies()
-    const bodies: { id: number; form: FormType; shape: number; planes: number; minSd: number; near: number }[] = []
+    const bodies: { id: number; form: FormType; shape: number; planes: number; minSd: number; near: number; worst: number[] }[] = []
     for (let k = 0; k < s.nBodies; k++) {
       const b = s.bodies[k]
-      const o = this.alive.find((a) => a.id === this.sandBodyIds[k])!
+      const o = this.sandBodyObjs[k]
       _sq1.set(b.qx, b.qy, b.qz, b.qw).invert()
       let minSd = Infinity
       let near = 0
+      let worst = -1
       for (let i = 0; i < s.highWater; i++) {
         if (s.state[i] === FREE) continue
         _v1.set(s.px[i] - b.px, s.py[i] - b.py, s.pz[i] - b.pz).applyQuaternion(_sq1)
         sdf(b, _v1.x, _v1.y, _v1.z, _sdOut)
-        if (_sdOut.d < minSd) minSd = _sdOut.d
+        if (_sdOut.d < minSd) {
+          minSd = _sdOut.d
+          worst = i
+        }
         if (_sdOut.d < SAND.radius + 0.02) near++
       }
-      bodies.push({ id: o.id, form: o.form.type, shape: b.shape, planes: b.planes ? b.planes.length / 4 : 0, minSd, near })
+      // The deepest grain: slot, awake (1) / asleep (0), position.
+      const w = worst >= 0 ? [worst, s.state[worst] === ASLEEP ? 0 : 1, s.px[worst], s.py[worst], s.pz[worst]] : []
+      bodies.push({ id: o.id, form: o.form.type, shape: b.shape, planes: b.planes ? b.planes.length / 4 : 0, minSd, near, worst: w })
     }
     let belowFloor = 0
     let nonFinite = 0
@@ -2414,7 +2476,7 @@ export class PhysicsEngine {
    * The Pour gesture without a finger: start at a ground point (x, z), move it, or
    * stop. Emission runs in the physics step exactly as a held finger's does.
    */
-  debugPour(opts: { start?: [number, number]; move?: [number, number]; stop?: boolean }): boolean {
+  debugPour(opts: { start?: [number, number]; move?: [number, number]; stop?: boolean; rate?: number }): boolean {
     if (opts.stop) {
       this.endPour()
       return false
@@ -2422,7 +2484,7 @@ export class PhysicsEngine {
     if (opts.start) {
       if (this.puzzle || this.mode !== 'pour' || this.frozen) return false
       this.endPour()
-      this.startPour(-1, opts.start[0], opts.start[1])
+      this.startPour(-1, opts.start[0], opts.start[1], opts.rate ?? POUR.rate)
     }
     if (opts.move && this.pour) {
       this.pour.x = opts.move[0]
@@ -2449,6 +2511,30 @@ export class PhysicsEngine {
     }
     if (opts.to && this.drag) this.drag.target.set(opts.to[0], opts.to[1], opts.to[2])
     return this.drag !== null
+  }
+
+  /**
+   * Hinge a body to the world: a revolute joint through `anchor` (world point) about
+   * `axis` (world direction), for see-saw tests. The joint goes when the body does.
+   */
+  debugPivot(id: number, anchor: [number, number, number], axis: [number, number, number]): boolean {
+    const obj = this.alive.find((o) => o.id === id)
+    if (!obj?.body || !obj.body.isDynamic()) return false
+    const R = this.R
+    if (!this.debugAnchor) this.debugAnchor = this.world.createRigidBody(R.RigidBodyDesc.fixed())
+    const t = obj.body.translation()
+    const q = obj.body.rotation()
+    const inv = new THREE.Quaternion(q.x, q.y, q.z, q.w).invert()
+    const local = new THREE.Vector3(anchor[0] - t.x, anchor[1] - t.y, anchor[2] - t.z).applyQuaternion(inv)
+    const ax = new THREE.Vector3(...axis).normalize()
+    // Rapier's revolute axis is in each body's frame; the anchor body has none (identity).
+    const axLocal = ax.clone().applyQuaternion(inv)
+    if (axLocal.distanceTo(ax) > 1e-6) return false
+    const data = R.JointData.revolute({ x: anchor[0], y: anchor[1], z: anchor[2] }, { x: local.x, y: local.y, z: local.z }, { x: ax.x, y: ax.y, z: ax.z })
+    this.world.createImpulseJoint(data, this.debugAnchor, obj.body, true)
+    obj.body.wakeUp()
+    this.markActive()
+    return true
   }
 
   /**
@@ -2806,6 +2892,7 @@ export class PhysicsEngine {
         max: timings[timings.length - 1] ?? 0,
       },
       frozen: this.frozen,
+      calm: { time: this.calmTime, ...this.calmBreaker },
       theme: this.theme.id,
       programs: this.renderer.info.programs?.length ?? -1,
       heat: {
@@ -2932,6 +3019,7 @@ export class PhysicsEngine {
           pos: o.currPos.toArray(),
           screen: toScreen(o.currPos),
           vel: v ? [v.x, v.y, v.z] : [0, 0, 0],
+          ang: o.body ? ((a) => [a.x, a.y, a.z])(o.body.angvel()) : [0, 0, 0],
           sleeping: o.body?.isSleeping() ?? false,
           kinematic: o.body?.isKinematic() ?? false,
           restitution: o.collider?.restitution() ?? 0,
@@ -3218,6 +3306,7 @@ export class PhysicsEngine {
       role: init.role ?? null,
       unbreakable: !!init.unbreakable,
       sandPlanes: shardPlanes(init.form),
+      sandImp: null,
     }
     this.alive.push(obj)
     if (this.alive.length > this.fireStats.peakBodies) this.fireStats.peakBodies = this.alive.length
@@ -4046,6 +4135,7 @@ export class PhysicsEngine {
     if (sim.count > 0) {
       const g = this.world.gravity
       sim.step(FIXED_DT, g.x, g.y, g.z)
+      this.applySandImpulses()
     }
     const ms = performance.now() - t0
     if (sim.count > 0 || sim.stepsRun !== ran) {
@@ -4068,11 +4158,102 @@ export class PhysicsEngine {
       let b = list[n]
       if (!b) list[n] = b = makeSandBody()
       this.toSandBody(o, b)
-      this.sandBodyIds[n] = o.id
+      b.id = o.id
+      b.coupled = o.body.isDynamic()
+      b.asleep = o.body.isSleeping()
+      this.sandBodyObjs[n] = o
       n++
     }
     sim.nBodies = n
-    this.sandBodyIds.length = n
+    this.sandBodyObjs.length = n
+  }
+
+  /**
+   * Two-way coupling: each coupled body gets the step's particle impulse once, at the
+   * impulse-weighted contact point: the awake grains' contacts plus the resting load of
+   * the sleeping grains on it.
+   *
+   * The grains were solved against the body as if it could not move, and the body only
+   * answers a step later, so sand riding on a light body would hand back more momentum
+   * than the body has and the two would shake each other ever harder (a lag-one loop
+   * with gain G = Σm/M + Σm·r²/I over the touching grains). So the contact part is
+   * low-passed per body with weight 1 / (1 + G): the same steady push, without the
+   * overshoot; a lone grain hitting a body (G ≈ 0) still lands in full at once.
+   *
+   * The total is capped at 0.5 × M × 9.81 × dt × 4 (twice the body's weight over the
+   * step) so a pour cannot launch it. A sleeping body takes no load: it wakes only when
+   * grains strike it (closing faster than 0.5 m/s) with more than 0.02 × M in one step;
+   * grains merely pressing on it, and smaller strikes, are dropped, so sand piled on a
+   * settled body, or a trickle onto a settled stack, does not keep it awake. (Never runs
+   * while frozen.)
+   */
+  private applySandImpulses(): void {
+    const sim = this.sand
+    if (!sim.couple) return
+    const t0 = performance.now()
+    const st = this.sandCouple
+    for (let k = 0; k < sim.nBodies; k++) {
+      const b = sim.bodies[k]
+      if (!b.coupled) continue
+      const o = this.sandBodyObjs[k]
+      const body = o.body
+      if (!body) continue
+      let f = o.sandImp
+      if (b.jw <= 0 && b.lw <= 0 && (!f || f[3] === 0)) continue
+      const m = body.mass()
+      if (b.asleep || body.isSleeping()) {
+        if (f) f.fill(0)
+        const raw = Math.sqrt(b.ix * b.ix + b.iy * b.iy + b.iz * b.iz)
+        if (raw <= SAND_WAKE_IMPULSE * m) {
+          if (b.jw > 0) st.dropped++
+          continue
+        }
+        st.woke++
+      }
+      // Low-pass the contact part (see above).
+      if (!f) f = o.sandImp = new Float64Array(7)
+      let w = 1
+      if (b.jm > 0) {
+        const c = body.worldCom()
+        const inertia = body.principalInertia()
+        const iMin = Math.max(1e-6, Math.min(inertia.x, inertia.y, inertia.z))
+        const mr2 = Math.max(0, b.jmr - 2 * (c.x * b.jmx + c.y * b.jmy + c.z * b.jmz) + (c.x * c.x + c.y * c.y + c.z * c.z) * b.jm)
+        w = 1 / (1 + b.jm / m + mr2 / iMin)
+      }
+      f[0] += w * (b.jx - f[0])
+      f[1] += w * (b.jy - f[1])
+      f[2] += w * (b.jz - f[2])
+      f[3] += w * (b.jw - f[3])
+      f[4] += w * (b.jpx - f[4])
+      f[5] += w * (b.jpy - f[5])
+      f[6] += w * (b.jpz - f[6])
+      if (f[3] < 1e-12) f.fill(0)
+      const jw = f[3] + b.lw
+      if (jw <= 0) continue
+      let jx = f[0] + b.lx
+      let jy = f[1] + b.ly
+      let jz = f[2] + b.lz
+      const j = Math.sqrt(jx * jx + jy * jy + jz * jz)
+      if (j < 1e-9) continue
+      const raw = j / (SAND_IMPULSE_CAP * m * FIXED_DT)
+      if (raw > 1) {
+        st.capped++
+        jx /= raw
+        jy /= raw
+        jz /= raw
+      }
+      if (raw > st.maxRaw) st.maxRaw = raw
+      if (Math.min(raw, 1) > st.maxApplied) st.maxApplied = Math.min(raw, 1)
+      st.applied++
+      _sandJ.x = jx
+      _sandJ.y = jy
+      _sandJ.z = jz
+      _sandP.x = (f[4] + b.lpx) / jw
+      _sandP.y = (f[5] + b.lpy) / jw
+      _sandP.z = (f[6] + b.lpz) / jw
+      body.applyImpulseAtPoint(_sandJ, _sandP, true)
+    }
+    st.ms += performance.now() - t0
   }
 
   /**
@@ -4163,9 +4344,9 @@ export class PhysicsEngine {
     return true
   }
 
-  private startPour(pointerId: number, x: number, z: number): void {
+  private startPour(pointerId: number, x: number, z: number, rate: number = POUR.rate): void {
     // The first grain comes out on the next step.
-    this.pour = { pointerId, x, z, acc: 1 - POUR.rate * FIXED_DT, ticked: false }
+    this.pour = { pointerId, x, z, acc: 1 - rate * FIXED_DT, ticked: false, rate }
     this.pourStats.holds++
     this.applyModeToControls()
     if (this.sand.full) this.pourCapped()
@@ -4201,7 +4382,7 @@ export class PhysicsEngine {
   private emitPour(): void {
     const p = this.pour!
     const sim = this.sand
-    p.acc += POUR.rate * FIXED_DT
+    p.acc += p.rate * FIXED_DT
     const n = Math.floor(p.acc)
     if (n <= 0) return
     p.acc -= n
@@ -4730,8 +4911,16 @@ export class PhysicsEngine {
         if (obj.debrisSlow >= DEBRIS_SLOW_SECONDS || obj.debrisRest >= DEBRIS_REST_SECONDS) expired.push(obj)
       }
 
-      if (lin2 > SLEEP_SPEED_LIMIT ** 2 || ang2 > SLEEP_ANGULAR_LIMIT ** 2) allCalm = false
+      if (lin2 > SLEEP_SPEED_LIMIT ** 2 || ang2 > SLEEP_ANGULAR_LIMIT ** 2) {
+        if (allCalm) {
+          this.calmBreaker.id = obj.id
+          this.calmBreaker.lin = Math.sqrt(lin2)
+          this.calmBreaker.ang = Math.sqrt(ang2)
+        }
+        allCalm = false
+      }
     }
+    if (allCalm) this.calmBreaker.id = -1
     for (const obj of expired) {
       if (!obj.body) continue
       // An ember burning itself out goes up in a little smoke.

@@ -316,9 +316,12 @@ module.exports = async function sandTests({ browser, devices, URL, OUT, check, s
   console.log(`SAND pile: ${pile.poured} grains, asleep at ${pile.sleptAt} s, slope ${slope.angle.toFixed(1)}°, height ${slope.height.toFixed(2)} m`)
 
   // ---- 7. Sand on every body shape, including each sliced half ----
+  // Coupling off here: the check is about grain–shape contact, and round bodies pushed
+  // by their pour roll away from it. touch-particles' couple 6 runs this scene coupled.
   const shapes = await ev(() => {
     const e = window.__playground
     window.__sd.reset()
+    e.debugSandCouple({ on: false })
     const P = Math.PI
     const ids = {}
     ids.cube = e.debugSpawnAt('cube', -2.5, 0.6, -2.5)
@@ -353,6 +356,7 @@ module.exports = async function sandTests({ browser, devices, URL, OUT, check, s
     }
     const settle = window.__sd.settle(20)
     const chk = e.debugSandCheck()
+    e.debugSandCouple({ on: true })
     const name = Object.fromEntries(Object.entries(ids).map(([k, id]) => [id, k]))
     return {
       settle,
@@ -813,14 +817,14 @@ module.exports = async function sandTests({ browser, devices, URL, OUT, check, s
     const e = window.__playground
     window.__sd.reset()
     e.setMode('pour')
-    // A full pool poured into one heap (10 s at 200/s), then held awake (sleep off) so
-    // every step solves all 2000 grains and their contacts.
+    // A full pool poured into one heap (10 s at 200/s), then held awake (sleep and the
+    // jam check off) so every step solves all 2000 grains and their contacts.
     e.debugPour({ start: [0, 0] })
     e.debugAdvance(10.2)
     e.debugPour({ stop: true })
     e.debugAdvance(2)
     const base = e.debugSandParams({})
-    e.debugSandParams({ sleepSteps: 1e9 })
+    e.debugSandParams({ sleepSteps: 1e9, jamSleeps: 1e9 })
     e.debugSandWakeAll()
     e.debugAdvance(0.5)
     // Three blocks of 400 steps; the median block is the one judged (all three are
@@ -835,12 +839,12 @@ module.exports = async function sandTests({ browser, devices, URL, OUT, check, s
     const awake = [...blocks].sort((x, y) => x.avg - y.avg)[1]
     awake.blocks = blocks.map((x) => +x.avg.toFixed(3))
     const awakeCount = e.debugSandStats().awake
-    e.debugSandParams({ sleepSteps: base.sleepSteps })
+    e.debugSandParams({ sleepSteps: base.sleepSteps, jamSleeps: base.jamSleeps })
     const settle = window.__sd.settle(15)
     e.debugSandReset()
     e.debugAdvance(4)
     const settled = e.debugSandTimings(0, 0)
-    return { awake, awakeCount, settle, settled, count: e.debugSandStats().count, restored: e.debugSandParams({}).sleepSteps === base.sleepSteps && base.sleepSteps < 1e6 }
+    return { awake, awakeCount, settle, settled, count: e.debugSandStats().count, restored: e.debugSandParams({}).sleepSteps === base.sleepSteps && base.sleepSteps < 1e6 && e.debugSandParams({}).jamSleeps === base.jamSleeps && base.jamSleeps < 1e6 }
   })
   check(
     `sand 17: 2000 awake grains step in ${bench.awake.avg.toFixed(2)} ms on average (≤ 1.5 ms), p95 ${bench.awake.p95.toFixed(2)} ms (≤ 3 ms), median of three 400-step blocks`,

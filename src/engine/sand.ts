@@ -14,7 +14,10 @@
  *    push out by the penetration; the inward part of the velocity relative to the body
  *    point is removed (restitution 0) and Coulomb friction acts on the tangential part,
  *    so a grain ends at v_body(point) + corrected v_rel (carried or pushed).
- *    One way only: particles never push bodies.
+ *  - Two-way: whatever a body contact does to an awake grain's velocity (Δv) the body
+ *    gets back as −m·Δv at the contact point, summed per body over the step (the engine
+ *    applies the sum once, capped, through Rapier). A sleeping grain resting on top of
+ *    an awake body adds its weight there instead.
  *  - Particle ↔ arena: the glass box (floor, four walls, ceiling) as six planes.
  *  - Sleep: a grain that moved slower than SAND.sleepSpeed for SAND.sleepSteps
  *    consecutive steps sleeps (skips integration, stays a fixed obstacle). Wake rules:
@@ -95,6 +98,30 @@ export const SAND = {
   maxSpeed: 4.5,
   /** Out of the arena by more than this (m): the particle is gone (back to the pool). */
   escapeMargin: 0.5,
+  /** Mass of one grain (kg): what it hands a body it hits or rests on. */
+  mass: 0.02,
+  /**
+   * A grain that falls asleep touching a body counts as resting on it (its weight goes
+   * to the body while the body is awake) when the contact normal is within 60° of "up".
+   */
+  restCos: 0.5,
+  /** A grain closing on a body faster than this (m/s) strikes it (see SandBody.ix). */
+  impactSpeed: 0.5,
+  /**
+   * A sleeping grain an awake body has moved into by more than this (m) wakes, however
+   * slowly the body moves (sand pushing a body can creep it below wakeLinear).
+   */
+  pierceSlop: 0.0005,
+  /**
+   * Jam check, once per this many steps awake (1 s): a grain still within jamDistance
+   * of where it was a check ago is jammed (rattling in a gap that sleeping neighbours
+   * or a body leave too small, so the sleep speed test never passes); jamSleeps jams in
+   * a row put it to sleep where it is. (Waking its neighbours to make room instead
+   * slowed every pile down: most jams are grains about to settle anyway.)
+   */
+  jamSteps: 60,
+  jamDistance: 0.03,
+  jamSleeps: 3,
 } as const
 
 /** Body shapes the sand understands (local frame, body origin = local origin). */
@@ -144,6 +171,49 @@ export interface SandBody {
   maxX: number
   maxY: number
   maxZ: number
+  /** The engine's id for the body (resting grains remember it). */
+  id: number
+  /** Takes impulses from the grains: a dynamic body (not fixed, not kinematic). */
+  coupled: boolean
+  /** Asleep in the rigid-body solver: resting grains put no weight on it. */
+  asleep: boolean
+  /**
+   * Out, written by each step (coupled bodies only): the impulse the awake grains'
+   * contacts gave the body (N·s, world), Σ|J| over them and Σ|J|·point, so their
+   * impulse-weighted contact point is (jpx, jpy, jpz) / jw …
+   */
+  jx: number
+  jy: number
+  jz: number
+  jw: number
+  jpx: number
+  jpy: number
+  jpz: number
+  /**
+   * … the part of J from grains striking it (closing faster than SAND.impactSpeed): all
+   * that counts toward waking a sleeping body, since grains merely pressing on it are
+   * load, and a sleeping body takes no load …
+   */
+  ix: number
+  iy: number
+  iz: number
+  /** … the resting load of the sleeping grains on it, in the same form as J … */
+  lx: number
+  ly: number
+  lz: number
+  lw: number
+  lpx: number
+  lpy: number
+  lpz: number
+  /**
+   * … and the awake grains touching it at the end of the step: Σm (kg), Σm·p and
+   * Σm·|p|² (how strongly they follow the body, linearly and in rotation).
+   */
+  jm: number
+  jmx: number
+  jmy: number
+  jmz: number
+  jmr: number
 }
 
 export function makeSandBody(): SandBody {
@@ -173,6 +243,31 @@ export function makeSandBody(): SandBody {
     maxX: 0,
     maxY: 0,
     maxZ: 0,
+    id: -1,
+    coupled: false,
+    asleep: false,
+    jx: 0,
+    jy: 0,
+    jz: 0,
+    jw: 0,
+    jpx: 0,
+    jpy: 0,
+    jpz: 0,
+    ix: 0,
+    iy: 0,
+    iz: 0,
+    lx: 0,
+    ly: 0,
+    lz: 0,
+    lw: 0,
+    lpx: 0,
+    lpy: 0,
+    lpz: 0,
+    jm: 0,
+    jmx: 0,
+    jmy: 0,
+    jmz: 0,
+    jmr: 0,
   }
 }
 
@@ -203,6 +298,8 @@ export interface SandStats {
   removed: number
   escaped: number
   sleeps: number
+  /** Grains put to sleep by the jam check (see SAND.jamSteps). */
+  jammed: number
   wakes: { body: number; removal: number; neighbour: number; drift: number; global: number }
   pairs: number
   bodyChecks: number
@@ -249,6 +346,16 @@ export class SandSim {
   private readonly ex: Float32Array
   private readonly ey: Float32Array
   private readonly ez: Float32Array
+  /** Jam check (SAND.jamSteps): where the grain was at the last check, steps since, jams in a row. */
+  private readonly jx: Float32Array
+  private readonly jy: Float32Array
+  private readonly jz: Float32Array
+  private readonly jt: Uint8Array
+  private readonly jn: Uint8Array
+  /** Last step's displacement: the sleep test averages two steps, so a two-step jiggle cancels. */
+  private readonly mx1: Float32Array
+  private readonly my1: Float32Array
+  private readonly mz1: Float32Array
 
   private readonly free: Int32Array
   private freeTop: number
@@ -282,6 +389,9 @@ export class SandSim {
   private nPairs = 0
   // Particle ↔ body candidates (i, body index).
   private bcA: Int32Array
+  /** Clean-up pass grains (packed indices, once each) and the marks that dedupe them. */
+  private clK: Int32Array
+  private readonly clMark: Uint8Array
   private bcB: Int32Array
   private nBc = 0
   // Packed, cell-sorted copy of the live particles for the solve (k = packed index).
@@ -316,6 +426,34 @@ export class SandSim {
   private readonly lay = { qx: 0, qy: 0, qz: 0, qox: 0, qoy: 0, qoz: 0, qst: 0, apart: 0, kKey: 0, kAct: 0, cStart: 0, cEnd: 0, rows: 0, pairA: 0, pairB: 0, pairW: 0 }
   /** Fastest body point touched this step (velocity limit after the solve). */
   private readonly qcarry: Float32Array
+  /**
+   * Per packed index: the body it touched this step with the normal most along "up"
+   * (−1: none), that normal's up part, and the contact point (a grain falling asleep
+   * there rests on that body).
+   */
+  private readonly qtb: Int32Array
+  private readonly qtu: Float32Array
+  private readonly qtx: Float32Array
+  private readonly qty: Float32Array
+  private readonly qtz: Float32Array
+  /** Per slot, while asleep: the id of the body it rests on (−1: none) and the contact point. */
+  private readonly rest: Int32Array
+  private readonly restX: Float32Array
+  private readonly restY: Float32Array
+  private readonly restZ: Float32Array
+  /** Coupled, awake bodies this step: id → index (resting loads). */
+  private readonly awakeById = new Map<number, number>()
+  /**
+   * Two-way coupling. Off: grains still collide with the bodies but never push them
+   * back (the benchmark's A/B switch).
+   */
+  couple = true
+  /** Coupling this step (switched on, and some body takes impulses). */
+  private coupleOn = false
+  /** The last body pass of the step (each grain–body contact counts its mass once). */
+  private lastPass = false
+  /** Friction against bodies and the glass (0 in the clean-up passes). */
+  private mu: number = SAND.bodyFriction
 
   // Coarse body grid (floor plan).
   private readonly bgN: number
@@ -361,9 +499,21 @@ export class SandSim {
     this.wz = f()
     this.shade = f()
     this.ex = f()
+    this.mx1 = f()
+    this.my1 = f()
+    this.mz1 = f()
     this.ey = f()
     this.ez = f()
     this.qcarry = f()
+    this.qtu = f()
+    this.qtx = f()
+    this.qty = f()
+    this.qtz = f()
+    this.restX = f()
+    this.restY = f()
+    this.restZ = f()
+    this.qtb = new Int32Array(cap).fill(-1)
+    this.rest = new Int32Array(cap).fill(-1)
     this.kSlot = new Int32Array(cap)
     this.kTmp = new Int32Array(cap)
     this.keyOfSlot = new Int32Array(cap)
@@ -371,6 +521,11 @@ export class SandSim {
     this.calm = new Uint8Array(cap)
     this.fast = new Uint8Array(cap)
     this.drift = new Uint8Array(cap)
+    this.jx = new Float32Array(cap)
+    this.jy = new Float32Array(cap)
+    this.jz = new Float32Array(cap)
+    this.jt = new Uint8Array(cap)
+    this.jn = new Uint8Array(cap)
     this.free = new Int32Array(cap)
     for (let i = 0; i < cap; i++) {
       this.free[i] = cap - 1 - i // pop order 0, 1, 2 …
@@ -422,6 +577,8 @@ export class SandSim {
     let k = 0
     for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) this.ring[k++] = dx + this.gnx * (dy + this.gny * dz)
     this.bcA = new Int32Array(cap * 2)
+    this.clK = new Int32Array(cap * 2)
+    this.clMark = new Uint8Array(cap)
     this.bcB = new Int32Array(cap * 2)
     this.bgN = Math.ceil((2 * Math.max(arena.halfX, arena.halfZ) + 2) / BODY_CELL)
     this.bgStart = new Int32Array(this.bgN * this.bgN + 1)
@@ -438,6 +595,7 @@ export class SandSim {
       removed: 0,
       escaped: 0,
       sleeps: 0,
+      jammed: 0,
       wakes: { body: 0, removal: 0, neighbour: 0, drift: 0, global: 0 },
       pairs: 0,
       bodyChecks: 0,
@@ -512,7 +670,7 @@ export class SandSim {
   resetStats(): void {
     const s = this.st
     s.peak = this._count
-    s.spawned = s.refused = s.removed = s.escaped = s.sleeps = 0
+    s.spawned = s.refused = s.removed = s.escaped = s.sleeps = s.jammed = 0
     s.wakes = { body: 0, removal: 0, neighbour: 0, drift: 0, global: 0 }
     s.pairs = s.bodyChecks = s.steps = 0
   }
@@ -524,9 +682,10 @@ export class SandSim {
       return -1
     }
     const i = this.free[--this.freeTop]
-    this.px[i] = this.ox[i] = this.sx[i] = this.wx[i] = x
-    this.py[i] = this.oy[i] = this.sy[i] = this.wy[i] = y
-    this.pz[i] = this.oz[i] = this.sz[i] = this.wz[i] = z
+    this.px[i] = this.ox[i] = this.sx[i] = this.wx[i] = this.jx[i] = x
+    this.py[i] = this.oy[i] = this.sy[i] = this.wy[i] = this.jy[i] = y
+    this.pz[i] = this.oz[i] = this.sz[i] = this.wz[i] = this.jz[i] = z
+    this.jt[i] = this.jn[i] = 0
     this.vx[i] = vx
     this.vy[i] = vy
     this.vz[i] = vz
@@ -535,6 +694,8 @@ export class SandSim {
     this.fast[i] = 0
     this.drift[i] = 1
     this.ex[i] = this.ey[i] = this.ez[i] = 0
+    this.mx1[i] = this.my1[i] = this.mz1[i] = 0
+    this.rest[i] = -1
     if (i >= this.hi) this.hi = i + 1
     this._count++
     this._awake++
@@ -550,6 +711,7 @@ export class SandSim {
     if (s === FREE) return
     if (s === AWAKE) this._awake--
     this.state[i] = FREE
+    this.rest[i] = -1
     this._count--
     this.free[this.freeTop++] = i
     this.st.removed++
@@ -564,6 +726,7 @@ export class SandSim {
   /** Every particle gone (Clear All, Puzzle entry, scene load). */
   clear(): void {
     this.state.fill(FREE)
+    this.rest.fill(-1)
     this.freeTop = this.cap
     for (let i = 0; i < this.cap; i++) this.free[i] = this.cap - 1 - i
     this.head.fill(-1)
@@ -631,9 +794,12 @@ export class SandSim {
     this.calm[i] = 0
     this.drift[i] = 1
     this.ex[i] = this.ey[i] = this.ez[i] = 0
-    this.wx[i] = this.px[i]
-    this.wy[i] = this.py[i]
-    this.wz[i] = this.pz[i]
+    this.mx1[i] = this.my1[i] = this.mz1[i] = 0
+    this.rest[i] = -1
+    this.wx[i] = this.jx[i] = this.px[i]
+    this.wy[i] = this.jy[i] = this.py[i]
+    this.wz[i] = this.jz[i] = this.pz[i]
+    this.jt[i] = this.jn[i] = 0
     this._awake++
   }
 
@@ -717,6 +883,49 @@ export class SandSim {
     return n
   }
 
+  /**
+   * Wake the sleeping grains that an awake body overlaps by more than SAND.pierceSlop
+   * (hash cells around its box; the body's own distance function), and the grains in
+   * the cells around each. Returns how many woke.
+   */
+  private wakePierced(): number {
+    let n = 0
+    const lim = this.radius - SAND.pierceSlop
+    const pad = this.radius
+    const { head, next, state, px, py, pz } = this
+    const nx = this.gnx
+    const nxy = nx * this.gny
+    const sd = _sd
+    for (let k = 0; k < this.nBodies; k++) {
+      const b = this.bodies[k]
+      if (b.asleep) continue
+      if (this.gridDirty) this.rebuildGrid()
+      const x0 = this.cellX(b.minX - pad)
+      const x1 = this.cellX(b.maxX + pad)
+      const y0 = this.cellY(b.minY - pad)
+      const y1 = this.cellY(b.maxY + pad)
+      const z0 = this.cellZ(b.minZ - pad)
+      const z1 = this.cellZ(b.maxZ + pad)
+      for (let z = z0; z <= z1; z++) {
+        for (let y = y0; y <= y1; y++) {
+          let c = x0 + nx * y + nxy * z
+          for (let x = x0; x <= x1; x++, c++) {
+            for (let j = head[c]; j >= 0; j = next[j]) {
+              if (state[j] !== ASLEEP) continue
+              bodyDistance(b, px[j], py[j], pz[j], sd)
+              if (sd.d >= lim) continue
+              // With its neighbours, so it is not squeezed between the body and grains
+              // that cannot move.
+              this.wake(j)
+              n += 1 + this.wakeAround(j)
+            }
+          }
+        }
+      }
+    }
+    return n
+  }
+
   private rebuildBodyGrid(): void {
     const n = this.bgN
     const half = (n * BODY_CELL) / 2
@@ -768,6 +977,7 @@ export class SandSim {
    * Returns the number of awake particles after the step.
    */
   step(dt: number, gx: number, gy: number, gz: number): number {
+    this.beginCoupling(dt, gx, gy, gz)
     if (this._count === 0) return 0
     const r = this.radius
     const st = this.st
@@ -785,6 +995,8 @@ export class SandSim {
         }
       }
     }
+    // Sleeping grains an awake body has crept into wake (see SAND.pierceSlop).
+    if (this._awake < this._count && !this.wakeAllPending) st.wakes.body += this.wakePierced()
     if (this._awake === 0 && !moving && !this.wakeAllPending && this.wakeBoxes.length === 0 && this.pendingFast === 0) return 0
     st.steps++
     this.dt = dt
@@ -884,7 +1096,22 @@ export class SandSim {
       this.solvePairs()
     }
     this.solveArena()
+    this.lastPass = true
     this.solveBodies()
+    this.lastPass = false
+    // Then three times out of the bodies and the glass along the normals only (no
+    // friction, no impulse): a grain wedged between two surfaces must not end the step
+    // inside one because the other's friction dragged it back. Only grains near a body
+    // can have been moved since the last arena pass.
+    if (this.nBc > 0) {
+      const nCl = this.cleanupList()
+      this.mu = 0
+      for (let it = 0; it < 3; it++) {
+        this.solveBodies(true)
+        this.solveArena(this.clK, nCl)
+      }
+      this.mu = SAND.bodyFriction
+    }
     this.gridDirty = true
 
     // 5. Unpack; velocities, sleep, fast / drift flags, escapes.
@@ -895,6 +1122,8 @@ export class SandSim {
     const esc = SAND.escapeMargin
     const { wx, wy, wz, ex, ey, ez, kAct, kSlot, qx, qy, qz, qox, qoy, qoz, qcarry } = this
     const smooth = SAND.sleepSmoothing
+    const { jx, jy, jz, jt, jn } = this
+    const jam2 = SAND.jamDistance * SAND.jamDistance
     for (let a = 0; a < this.nAct; a++) {
       const k = kAct[a]
       const i = kSlot[k]
@@ -952,21 +1181,53 @@ export class SandSim {
       vz[i] = uz
       // Speed for sleeping: how far it actually went, smoothed over a few steps. A grain
       // wedged between neighbours (or a body) it cannot satisfy all at once may keep a
-      // solver velocity, or rock by a millimetre, while going nowhere.
-      const ax = (ex[i] += (mx - ex[i]) * smooth)
-      const ay = (ey[i] += (my - ey[i]) * smooth)
-      const az = (ez[i] += (mz - ez[i]) * smooth)
+      // solver velocity, or rock by a millimetre, while going nowhere. The average of
+      // this step's and last step's displacement goes in, so rocking back and forth
+      // every other step cancels out exactly.
+      const { mx1, my1, mz1 } = this
+      const ax = (ex[i] += ((mx + mx1[i]) * 0.5 - ex[i]) * smooth)
+      const ay = (ey[i] += ((my + my1[i]) * 0.5 - ey[i]) * smooth)
+      const az = (ez[i] += ((mz + mz1[i]) * 0.5 - ez[i]) * smooth)
+      mx1[i] = mx
+      my1[i] = my
+      mz1[i] = mz
+      let sleepNow = false
       if ((ax * ax + ay * ay + az * az) * invDt * invDt < sleep2) {
-        if (++this.calm[i] >= SAND.sleepSteps) {
-          state[i] = ASLEEP
-          vx[i] = vy[i] = vz[i] = 0
-          sx[i] = ox[i] = x
-          sy[i] = oy[i] = y
-          sz[i] = oz[i] = z
-          this._awake--
-          st.sleeps++
-        }
+        if (++this.calm[i] >= SAND.sleepSteps) sleepNow = true
       } else this.calm[i] = 0
+      if (!sleepNow && ++jt[i] >= SAND.jamSteps) {
+        // Jam check (see SAND.jamSteps).
+        jt[i] = 0
+        const dx = x - jx[i]
+        const dy = y - jy[i]
+        const dz = z - jz[i]
+        if (dx * dx + dy * dy + dz * dz < jam2) {
+          if (++jn[i] >= SAND.jamSleeps) {
+            sleepNow = true
+            st.jammed++
+          }
+        } else jn[i] = 0
+        jx[i] = x
+        jy[i] = y
+        jz[i] = z
+      }
+      if (sleepNow) {
+        state[i] = ASLEEP
+        // Resting on a body (touching it from above this step)?
+        const tb = this.qtb[k]
+        if (tb >= 0 && this.qtu[k] > SAND.restCos) {
+          this.rest[i] = this.bodies[tb].id
+          this.restX[i] = this.qtx[k]
+          this.restY[i] = this.qty[k]
+          this.restZ[i] = this.qtz[k]
+        }
+        vx[i] = vy[i] = vz[i] = 0
+        sx[i] = ox[i] = x
+        sy[i] = oy[i] = y
+        sz[i] = oz[i] = z
+        this._awake--
+        st.sleeps++
+      }
     }
     return this._awake
   }
@@ -1036,6 +1297,7 @@ export class SandSim {
       const s = state[i]
       qst[k] = s
       qcarry[k] = 0
+      this.qtb[k] = -1
       if (s === AWAKE) kAct[nAct++] = k
     }
     if (prev >= 0) cEnd[prev] = n
@@ -1138,23 +1400,65 @@ export class SandSim {
    * The glass box: floor, ceiling and four walls are static planes. Push out by the
    * penetration, then Coulomb friction on the slide (see `contact`).
    */
-  private solveArena(): void {
+  /** The packed grains that are body candidates this step, once each, into clK. */
+  private cleanupList(): number {
+    const { bcA, clMark } = this
+    if (this.clK.length < this.nBc) this.clK = new Int32Array(this.bcA.length)
+    const clK = this.clK
+    let n = 0
+    for (let c = 0; c < this.nBc; c++) {
+      const k = bcA[c]
+      if (clMark[k]) continue
+      clMark[k] = 1
+      clK[n++] = k
+    }
+    for (let c = 0; c < n; c++) clMark[clK[c]] = 0
+    return n
+  }
+
+  /**
+   * The glass: every awake grain (or the `n` packed grains in `list`) against the floor,
+   * ceiling and walls. The same rule as `contact` for a still, axis-aligned surface
+   * (written out per axis: this runs over every awake grain several times a step).
+   */
+  private solveArena(list: Int32Array = this.kAct, n: number = this.nAct): void {
     const r = this.radius
-    const { qx, qy, qz, kAct } = this
+    const { qx, qy, qz, qox, qoy, qoz } = this
     const { halfX, halfZ, height } = this.arena
     const lo = r
     const hiY = height - r
     const hx = halfX - r
     const hz = halfZ - r
-    for (let a = 0; a < this.nAct; a++) {
-      const k = kAct[a]
-      if (qy[k] < lo) this.contact(k, 0, 1, 0, lo - qy[k], 0, 0, 0)
-      else if (qy[k] > hiY) this.contact(k, 0, -1, 0, qy[k] - hiY, 0, 0, 0)
-      if (qx[k] < -hx) this.contact(k, 1, 0, 0, -hx - qx[k], 0, 0, 0)
-      else if (qx[k] > hx) this.contact(k, -1, 0, 0, qx[k] - hx, 0, 0, 0)
-      if (qz[k] < -hz) this.contact(k, 0, 0, 1, -hz - qz[k], 0, 0, 0)
-      else if (qz[k] > hz) this.contact(k, 0, 0, -1, qz[k] - hz, 0, 0, 0)
+    for (let a = 0; a < n; a++) {
+      const k = list[a]
+      if (qy[k] < lo) this.glass(qy, qoy, qx, qox, qz, qoz, k, 1, lo - qy[k])
+      else if (qy[k] > hiY) this.glass(qy, qoy, qx, qox, qz, qoz, k, -1, qy[k] - hiY)
+      if (qx[k] < -hx) this.glass(qx, qox, qy, qoy, qz, qoz, k, 1, -hx - qx[k])
+      else if (qx[k] > hx) this.glass(qx, qox, qy, qoy, qz, qoz, k, -1, qx[k] - hx)
+      if (qz[k] < -hz) this.glass(qz, qoz, qx, qox, qy, qoy, k, 1, -hz - qz[k])
+      else if (qz[k] > hz) this.glass(qz, qoz, qx, qox, qy, qoy, k, -1, qz[k] - hz)
     }
+  }
+
+  /**
+   * `contact` against a still pane whose normal is ±axis A (s = ±1): out by pen, the
+   * closing part of the step removed, Coulomb friction on the slide along B and C.
+   */
+  private glass(A: Float64Array, OA: Float64Array, B: Float64Array, OB: Float64Array, C: Float64Array, OC: Float64Array, k: number, s: number, pen: number): void {
+    A[k] += s * pen
+    const dn = (A[k] - OA[k]) * s
+    let push = pen
+    if (dn < 0) {
+      OA[k] += s * dn
+      push -= dn
+    }
+    const rb = B[k] - OB[k]
+    const rc = C[k] - OC[k]
+    const t = Math.sqrt(rb * rb + rc * rc)
+    const lim = this.mu * push
+    const f = t < 1e-12 ? 0 : t <= lim ? 1 : lim / t
+    B[k] -= rb * f
+    C[k] -= rc * f
   }
 
   /**
@@ -1166,10 +1470,18 @@ export class SandSim {
    *    the step's start point x₀ along n, so the implied velocity no longer closes …
    *  - … and Coulomb friction (μ) removes up to μ × |normal change| of the tangential
    *    part, so the grain ends at v_body + corrected v_rel (carried or pushed).
+   * `bi` is the body's index (−1: the arena). A coupled body gets the reaction −m·Δv at
+   * the contact point (the grain's centre less a radius along n), where Δv is the
+   * velocity the contact took away: the grain's closing speed on the surface (what it
+   * moved toward it this step, gravity included) and the slide friction removed (at
+   * most μ × that). Pushing out overlap the grain started the step with is position
+   * repair, not momentum, and gives the body nothing.
    */
-  private contact(k: number, nx: number, ny: number, nz: number, pen: number, bvx: number, bvy: number, bvz: number): void {
+  private contact(k: number, nx: number, ny: number, nz: number, pen: number, bvx: number, bvy: number, bvz: number, bi: number): void {
     const { qx, qy, qz, qox, qoy, qoz } = this
     const dt = this.dt
+    // Closing displacement on the surface this step, before the push (= v_in · dt).
+    const vin = -((qx[k] - qox[k] - bvx * dt) * nx + (qy[k] - qoy[k] - bvy * dt) * ny + (qz[k] - qoz[k] - bvz * dt) * nz)
     qx[k] += nx * pen
     qy[k] += ny * pen
     qz[k] += nz * pen
@@ -1191,50 +1503,166 @@ export class SandSim {
     ry -= ny * dn
     rz -= nz * dn
     const t = Math.sqrt(rx * rx + ry * ry + rz * rz)
-    if (t < 1e-12) return
-    const lim = SAND.bodyFriction * push
-    const f = t <= lim ? 1 : lim / t
+    const lim = this.mu * push
+    const f = t < 1e-12 ? 0 : t <= lim ? 1 : lim / t
     qx[k] -= rx * f
     qy[k] -= ry * f
     qz[k] -= rz * f
+    if (bi < 0) return
+    // Contact point on the body's surface; note the most "upward" body touch (rest).
+    const r = this.radius
+    const cx = qx[k] - nx * r
+    const cy = qy[k] - ny * r
+    const cz = qz[k] - nz * r
+    const u = nx * this.upX + ny * this.upY + nz * this.upZ
+    if (this.qtb[k] < 0 || u > this.qtu[k]) {
+      this.qtb[k] = bi
+      this.qtu[k] = u
+      this.qtx[k] = cx
+      this.qty[k] = cy
+      this.qtz[k] = cz
+    }
+    if (!this.coupleOn) return
+    const b = this.bodies[bi]
+    if (!b.coupled) return
+    if (this.lastPass) {
+      const m = SAND.mass
+      b.jm += m
+      b.jmx += m * cx
+      b.jmy += m * cy
+      b.jmz += m * cz
+      b.jmr += m * (cx * cx + cy * cy + cz * cz)
+    }
+    if (vin <= 0) return
+    const jn = push < vin ? push : vin
+    const ts = t * f
+    const ft = ts > 1e-12 ? (ts < SAND.bodyFriction * jn ? 1 : (SAND.bodyFriction * jn) / ts) * f : 0
+    const s = -SAND.mass / dt
+    const jx = (nx * jn - rx * ft) * s
+    const jy = (ny * jn - ry * ft) * s
+    const jz = (nz * jn - rz * ft) * s
+    const w = Math.sqrt(jx * jx + jy * jy + jz * jz)
+    b.jx += jx
+    b.jy += jy
+    b.jz += jz
+    b.jw += w
+    b.jpx += w * cx
+    b.jpy += w * cy
+    b.jpz += w * cz
+    if (vin > SAND.impactSpeed * dt) {
+      b.ix += jx
+      b.iy += jy
+      b.iz += jz
+    }
   }
 
-  private solveBodies(): void {
+  /**
+   * Start of a step: clear every body's impulse sums, then add the resting load: each
+   * sleeping grain that fell asleep on top of a body puts its weight (m·g·dt along
+   * this step's gravity) on it at its contact point, while that body is awake. A
+   * sleeping body takes none.
+   */
+  private beginCoupling(dt: number, gx: number, gy: number, gz: number): void {
+    let awake = 0
+    let any = false
+    const byId = this.awakeById
+    byId.clear()
+    for (let k = 0; k < this.nBodies; k++) {
+      const b = this.bodies[k]
+      b.jx = b.jy = b.jz = b.jw = b.jpx = b.jpy = b.jpz = 0
+      b.ix = b.iy = b.iz = 0
+      b.lx = b.ly = b.lz = b.lw = b.lpx = b.lpy = b.lpz = 0
+      b.jm = b.jmx = b.jmy = b.jmz = b.jmr = 0
+      if (!b.coupled) continue
+      any = true
+      if (!b.asleep) {
+        byId.set(b.id, k)
+        awake++
+      }
+    }
+    this.coupleOn = this.couple && any
+    if (!this.coupleOn || awake === 0 || this._count === this._awake) return
+    const { state, rest, restX, restY, restZ } = this
+    const m = SAND.mass * dt
+    const w = m * Math.sqrt(gx * gx + gy * gy + gz * gz)
+    for (let i = 0; i < this.hi; i++) {
+      const id = rest[i]
+      if (id < 0 || state[i] !== ASLEEP) continue
+      const k = byId.get(id)
+      if (k === undefined) continue
+      const b = this.bodies[k]
+      b.lx += m * gx
+      b.ly += m * gy
+      b.lz += m * gz
+      b.lw += w
+      b.lpx += w * restX[i]
+      b.lpy += w * restY[i]
+      b.lpz += w * restZ[i]
+    }
+  }
+
+  /** Grain ↔ body contacts; `cleanup`: push out only (this.mu is 0), no impulse, no touch noted. */
+  private solveBodies(cleanup = false): void {
     const n = this.nBc
     if (n === 0) return
     const r = this.radius
     const { qx, qy, qz, bcA, bcB, qcarry } = this
     const sd = _sd
+    // Touching the glass (within 0.5 mm), for the clean-up pass.
+    const e = 5e-4
+    const lo = r + e
+    const hiY = this.arena.height - r - e
+    const hx = this.arena.halfX - r - e
+    const hz = this.arena.halfZ - r - e
     for (let c = 0; c < n; c++) {
       const k = bcA[c]
       const b = this.bodies[bcB[c]]
-      // World → local: rotate the offset by the inverse pose.
-      const ox = qx[k] - b.px
-      const oy = qy[k] - b.py
-      const oz = qz[k] - b.pz
-      const qx_ = -b.qx
-      const qy_ = -b.qy
-      const qz_ = -b.qz
-      const qw = b.qw
-      // t = 2 q × v ; v' = v + w t + q × t
-      let tx = 2 * (qy_ * oz - qz_ * oy)
-      let ty = 2 * (qz_ * ox - qx_ * oz)
-      let tz = 2 * (qx_ * oy - qy_ * ox)
-      const lx = ox + qw * tx + (qy_ * tz - qz_ * ty)
-      const ly = oy + qw * ty + (qz_ * tx - qx_ * tz)
-      const lz = oz + qw * tz + (qx_ * ty - qy_ * tx)
-      sdf(b, lx, ly, lz, sd)
+      bodyDistance(b, qx[k], qy[k], qz[k], sd)
       if (sd.d >= r) continue
       // Local normal → world (rotate by the pose).
       const Qx = b.qx
       const Qy = b.qy
       const Qz = b.qz
-      tx = 2 * (Qy * sd.nz - Qz * sd.ny)
-      ty = 2 * (Qz * sd.nx - Qx * sd.nz)
-      tz = 2 * (Qx * sd.ny - Qy * sd.nx)
-      const nx = sd.nx + qw * tx + (Qy * tz - Qz * ty)
-      const ny = sd.ny + qw * ty + (Qz * tx - Qx * tz)
-      const nz = sd.nz + qw * tz + (Qx * ty - Qy * tx)
+      const qw = b.qw
+      const tx = 2 * (Qy * sd.nz - Qz * sd.ny)
+      const ty = 2 * (Qz * sd.nx - Qx * sd.nz)
+      const tz = 2 * (Qx * sd.ny - Qy * sd.nx)
+      let nx = sd.nx + qw * tx + (Qy * tz - Qz * ty)
+      let ny = sd.ny + qw * ty + (Qz * tx - Qx * tz)
+      let nz = sd.nz + qw * tz + (Qx * ty - Qy * tx)
+      let pen = r - sd.d
+      if (cleanup) {
+        // Wedged against the glass (a body rolled onto a grain on the floor): leave along
+        // the glass, i.e. the body's normal less its part into the pane, by up to 2r.
+        // Which panes it is pressed against (1: x, 2: y, 4: z).
+        let g = 0
+        if (ny < 0 && qy[k] <= lo) (ny = 0), (g |= 2)
+        else if (ny > 0 && qy[k] >= hiY) (ny = 0), (g |= 2)
+        if (nx < 0 && qx[k] <= -hx) (nx = 0), (g |= 1)
+        else if (nx > 0 && qx[k] >= hx) (nx = 0), (g |= 1)
+        if (nz < 0 && qz[k] <= -hz) (nz = 0), (g |= 4)
+        else if (nz > 0 && qz[k] >= hz) (nz = 0), (g |= 4)
+        if (g) {
+          let l = Math.sqrt(nx * nx + ny * ny + nz * nz)
+          if (l < 0.3) {
+            // Crushed under the body: out sideways (along the panes), away from its centre.
+            const sx = g & 1 ? 0 : qx[k] - b.px
+            const sy = g & 2 ? 0 : qy[k] - b.py
+            const sz = g & 4 ? 0 : qz[k] - b.pz
+            const sl = Math.sqrt(sx * sx + sy * sy + sz * sz)
+            if (sl < 1e-6) continue
+            nx = sx / sl
+            ny = sy / sl
+            nz = sz / sl
+            l = 0.3
+          } else {
+            nx /= l
+            ny /= l
+            nz /= l
+          }
+          pen = Math.min(pen / l, 2 * r)
+        }
+      }
       // Velocity of the body at the contact point: v + ω × r.
       const cx = qx[k] - b.px
       const cy = qy[k] - b.py
@@ -1244,7 +1672,7 @@ export class SandSim {
       const bvz = b.vz + (b.wx * cy - b.wy * cx)
       const s = Math.sqrt(bvx * bvx + bvy * bvy + bvz * bvz)
       if (s > qcarry[k]) qcarry[k] = s
-      this.contact(k, nx, ny, nz, r - sd.d, bvx, bvy, bvz)
+      this.contact(k, nx, ny, nz, pen, bvx, bvy, bvz, cleanup ? -1 : bcB[c])
     }
   }
 
@@ -1258,6 +1686,22 @@ export class SandSim {
     const L = this.lay
     this.kern.sand_solve_pairs(L.qx, L.qy, L.qz, L.qox, L.qoy, L.qoz, L.qst, L.pairA, L.pairB, L.pairW, this.nPairs, L.apart, 2 * this.radius, SAND.friction)
   }
+}
+
+/** Signed distance from a world point to a body (and the local outward normal): `sdf` in the body's frame. */
+export function bodyDistance(b: SandBody, x: number, y: number, z: number, out: { d: number; nx: number; ny: number; nz: number }): void {
+  // World → local: rotate the offset by the inverse pose (t = 2 q × v; v' = v + w t + q × t).
+  const ox = x - b.px
+  const oy = y - b.py
+  const oz = z - b.pz
+  const qx = -b.qx
+  const qy = -b.qy
+  const qz = -b.qz
+  const qw = b.qw
+  const tx = 2 * (qy * oz - qz * oy)
+  const ty = 2 * (qz * ox - qx * oz)
+  const tz = 2 * (qx * oy - qy * ox)
+  sdf(b, ox + qw * tx + (qy * tz - qz * ty), oy + qw * ty + (qz * tx - qx * tz), oz + qw * tz + (qx * ty - qy * tx), out)
 }
 
 /**
